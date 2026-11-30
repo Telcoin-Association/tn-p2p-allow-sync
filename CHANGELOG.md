@@ -7,6 +7,16 @@ Generated from commit messages by git-cliff when a release is cut (`make release
 The commits on `main` since the newest release below; `make release-prep` writes them into the next release's section.
 
 <!-- ANCHOR: releases -->
+## [v0.1.3] - 2026-11-30
+<!-- release-base: 13024398873c4ccae5a413ead80b1caeba21d91e -->
+### Bug fixes
+- **sync**: Mark every early exit and bound the nft child ([#15](https://github.com/Telcoin-Association/tn-p2p-allow-sync/pull/15))
+- **sync**: Validate only the snapshot fields the decision reads ([#14](https://github.com/Telcoin-Association/tn-p2p-allow-sync/pull/14))
+### Build, CI and chores
+- **release**: Move the signing submodule to 813fcf4 for locale-independent release notes
+### Other
+- Update release signers - steve
+
 ## [v0.1.2] - 2026-11-17
 <!-- release-base: 0bc4d11b9fe5d7009dcda8bc71956b5dcfbcd695 -->
 ### Build, CI and chores
