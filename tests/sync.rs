@@ -581,12 +581,15 @@ fn stale_snapshots_keep_the_last_good_program_and_success_clears_the_staleness()
         .ok_or("not an object")?
         .insert("version".to_owned(), json!(2));
     let regressed = primary_only(41, vec![entry(0x11, &[ip4("203.0.113.10")])]);
+    // 3 epochs below 42, the TTL itself: the deepest regression that is still stale
+    let at_ttl = primary_only(39, vec![entry(0x11, &[ip4("203.0.113.10")])]);
     let cases = [
         (vec![Response::Down], "rpc-unreachable"),
         (vec![fake_rpc::error(-32001)], "rpc-error--32001"),
         (vec![fake_rpc::error(-32601)], "rpc-method-missing"),
         (answers(&version_2), "snapshot-version-2"),
         (answers(&regressed), "epoch-regressed"),
+        (answers(&at_ttl), "epoch-regressed"),
         (vec![Response::Status(500)], "rpc-http-500"),
     ];
     for (n, (responses, reason)) in cases.into_iter().enumerate() {
