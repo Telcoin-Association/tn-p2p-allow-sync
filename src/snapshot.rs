@@ -250,11 +250,16 @@ pub struct Swarm {
     ///
     /// The primary of a parsed snapshot is always authoritative.
     /// A worker swarm that is not is additions-only: its addresses are kept and refreshed, its missing keys are never removed.
+    /// A skipped entry leaves the flag alone; memory reads [`Swarm::skipped`] beside it.
     pub authoritative: bool,
     /// The epoch of the swarm's latest accepted pool publication, or `None` before the first.
     pub tracked_epoch: Option<u64>,
     /// Every key the swarm lists, duplicates merged.
     pub entries: BTreeMap<BlsKey, Entry>,
+    /// Entries this swarm listed whose `bls_pubkey` is not a key; each is skipped and counted in [`Warnings::bad_keys`].
+    ///
+    /// A swarm with `skipped > 0` is additions-only in memory (rule 4): the key it skipped may be one it still holds, so its omissions strike nothing.
+    pub skipped: u64,
 }
 
 /// One key of a [`Swarm`].
@@ -300,7 +305,9 @@ pub struct Warnings {
     pub truncated_lists: u64,
     /// One when the primary's `tracked_epoch` is above the epoch of its admission window; the pool is accepted as published.
     pub pool_ahead: u64,
-    /// Entries whose `bls_pubkey` is not `0x` and 192 hex digits; each is skipped.
+    /// Entries whose `bls_pubkey` is not `0x` and 192 hex digits; each is skipped and counted in its swarm's [`Swarm::skipped`] too.
+    ///
+    /// A swarm that skipped an entry is additions-only in memory for the run, so the skipped key is never struck.
     ///
     /// A swarm that lists entries and keeps none is [`SnapshotError::Bls`] instead, since a key encoding this build does not read must not empty a set.
     pub bad_keys: u64,
@@ -485,25 +492,23 @@ fn fallback_fault(fallback: Option<&str>) -> Option<SnapshotError> {
 /// A parsed key, whether its hex was upper case, and the raw entry it came from.
 type ParsedEntry<'a> = ((BlsKey, bool), &'a RawEntry);
 
-/// Parses every listed key, skipping an entry whose key is not one and counting it in [`Warnings::bad_keys`].
+/// Parses every listed key, skipping an entry whose key is not one; returns the kept entries and how many were skipped.
 ///
 /// A node change to one entry must not freeze the table, so a bad key drops its entry alone.
 /// A key encoding this build does not read breaks every key at once, so a swarm that lists entries and keeps none is refused; skipping would empty the sets instead.
-fn parse_keys<'a>(
-    raw_entries: &'a [RawEntry],
-    warnings: &mut Warnings,
-) -> Result<Vec<ParsedEntry<'a>>, SnapshotError> {
-    let parsed: Vec<ParsedEntry<'a>> = raw_entries
+fn parse_keys(raw_entries: &[RawEntry]) -> Result<(Vec<ParsedEntry<'_>>, u64), SnapshotError> {
+    let parsed: Vec<ParsedEntry<'_>> = raw_entries
         .iter()
         .filter_map(|raw_entry| {
             BlsKey::parse_reporting_case(&raw_entry.bls_pubkey)
                 .map(|key| (key, raw_entry))
-                .inspect_err(|_| bump(&mut warnings.bad_keys))
                 .ok()
         })
         .collect();
+    // every entry that was not kept had a key that does not parse
+    let skipped = u64::try_from(raw_entries.len().saturating_sub(parsed.len())).unwrap_or(u64::MAX);
     let kept = !parsed.is_empty() || raw_entries.is_empty();
-    kept.then_some(parsed).ok_or(SnapshotError::Bls)
+    kept.then_some((parsed, skipped)).ok_or(SnapshotError::Bls)
 }
 
 /// Reads one swarm whose name and size were checked; fails only when it lists entries and no key parses.
@@ -516,7 +521,9 @@ fn read_swarm(raw: RawSwarm, warnings: &mut Warnings) -> Result<(String, Swarm),
                     && fallback_fault(admission.fallback.as_deref()).is_none()
             },
         );
-    let parsed = parse_keys(&raw.entries, warnings)?;
+    // a skipped entry leaves `authoritative` alone, since the primary's flag drives the snapshot; memory reads `skipped`
+    let (parsed, skipped) = parse_keys(&raw.entries)?;
+    warnings.bad_keys = warnings.bad_keys.saturating_add(skipped);
     let mut entries = BTreeMap::new();
     for ((key, uppercase), raw_entry) in parsed {
         if uppercase {
@@ -537,6 +544,7 @@ fn read_swarm(raw: RawSwarm, warnings: &mut Warnings) -> Result<(String, Swarm),
         authoritative,
         tracked_epoch: raw.tracked_epoch,
         entries,
+        skipped,
     };
     Ok((raw.network, swarm))
 }
@@ -1317,6 +1325,15 @@ mod tests {
                 assert_eq!(snapshot.warnings.bad_keys, 1, "{name}");
                 assert_eq!(primary.entries.len(), 1, "{name}");
                 assert!(primary.authoritative, "{name}");
+                assert_eq!(primary.skipped, 1, "{name}");
+                assert!(
+                    snapshot
+                        .swarms
+                        .iter()
+                        .filter(|(swarm_name, _)| swarm_name.as_str() != PRIMARY_SWARM)
+                        .all(|(_, other)| other.skipped == 0),
+                    "{name}"
+                );
                 Ok(())
             })
     }
@@ -1337,6 +1354,28 @@ mod tests {
         let snapshot = parse(result)?;
         assert_eq!(snapshot.warnings.bad_keys, 0);
         assert!(swarm(&snapshot, PRIMARY_SWARM)?.entries.is_empty());
+        assert_eq!(swarm(&snapshot, PRIMARY_SWARM)?.skipped, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_key_in_a_worker_marks_that_worker_alone() -> TestResult {
+        let mut result = value(GOOD)?;
+        push_swarm(
+            &mut result,
+            &unavailable_worker("worker-0", &repeated_key("c3")),
+        )?;
+        let mut bad = at(&mut result, "/swarms/1/entries/0")?.clone();
+        *at(&mut bad, "/bls_pubkey")? = Value::from("0xbad");
+        at(&mut result, "/swarms/1/entries")?
+            .as_array_mut()
+            .ok_or("entries is not an array")?
+            .push(bad);
+        let snapshot = parse(result)?;
+        assert_eq!(snapshot.warnings.bad_keys, 1);
+        let worker = swarm(&snapshot, "worker-0")?;
+        assert_eq!((worker.skipped, worker.entries.len()), (1, 1));
+        assert_eq!(swarm(&snapshot, PRIMARY_SWARM)?.skipped, 0);
         Ok(())
     }
 

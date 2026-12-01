@@ -286,6 +286,7 @@ fn counts(sets: &Sets, floor: &BTreeSet<IpAddr>, state: &State, warnings: &Warni
         dns_skipped: warnings.dns_skipped,
         unparsed: warnings.unparsed,
         unknown_slots: warnings.unknown_slots,
+        bad_keys: warnings.bad_keys,
         ..Status::default()
     }
 }
@@ -1483,6 +1484,8 @@ mod tests {
             dns_skipped: 5,
             unparsed: 6,
             unknown_slots: 7,
+            // not part of the summary line
+            bad_keys: 8,
             ..Status::default()
         };
         assert_eq!(
@@ -1510,6 +1513,7 @@ mod tests {
             dns_skipped: 1,
             unparsed: 2,
             unknown_slots: 3,
+            bad_keys: 4,
             ..Warnings::default()
         };
         let status = counts(
@@ -1530,8 +1534,9 @@ mod tests {
                 status.dns_skipped,
                 status.unparsed,
                 status.unknown_slots,
+                status.bad_keys,
             ),
-            (Some(9), 4, 2, 1, 1, 2, 0, 1, 2, 3)
+            (Some(9), 4, 2, 1, 1, 2, 0, 1, 2, 3, 4)
         );
     }
 

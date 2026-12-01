@@ -90,7 +90,7 @@ impl fmt::Display for RunResult {
 
 /// The content of the status file, one field per key.
 ///
-/// The file holds the keys in this order, each on its own line: `STATUS_VERSION`, `TOOL_VERSION`, `RESULT`, `LAST_RUN`, `LAST_GOOD`, `EPOCH`, `EPOCH_DURATION`, `STALE_SINCE`, `STALE_REASON`, `ALLOWED_V4`, `ALLOWED_V6`, `STATIC_V4`, `STATIC_V6`, `FLOOR`, `KEYS`, `DNS_SKIPPED`, `UNPARSED`, `UNKNOWN_SLOTS`.
+/// The file holds the keys in this order, each on its own line: `STATUS_VERSION`, `TOOL_VERSION`, `RESULT`, `LAST_RUN`, `LAST_GOOD`, `EPOCH`, `EPOCH_DURATION`, `STALE_SINCE`, `STALE_REASON`, `ALLOWED_V4`, `ALLOWED_V6`, `STATIC_V4`, `STATIC_V6`, `FLOOR`, `KEYS`, `DNS_SKIPPED`, `UNPARSED`, `UNKNOWN_SLOTS`, `BAD_KEYS`.
 /// `STATUS_VERSION` is always [`STATUS_VERSION`] and has no field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -128,6 +128,8 @@ pub struct Status {
     pub unparsed: u64,
     /// `UNKNOWN_SLOTS`: slot names in the snapshot this build does not know.
     pub unknown_slots: u64,
+    /// `BAD_KEYS`: entries of the last good snapshot skipped for a `bls_pubkey` that is not a key.
+    pub bad_keys: u64,
 }
 
 impl Default for Status {
@@ -151,6 +153,7 @@ impl Default for Status {
             dns_skipped: 0,
             unparsed: 0,
             unknown_slots: 0,
+            bad_keys: 0,
         }
     }
 }
@@ -203,6 +206,7 @@ impl Status {
                 "DNS_SKIPPED" => status.dns_skipped = count(value),
                 "UNPARSED" => status.unparsed = count(value),
                 "UNKNOWN_SLOTS" => status.unknown_slots = count(value),
+                "BAD_KEYS" => status.bad_keys = count(value),
                 _ => {}
             }
         }
@@ -216,7 +220,7 @@ impl Status {
     /// Every key with its value as the file writes it, in file order, `STATUS_VERSION` first.
     ///
     /// The values are not checked here; [`Status::render`] does that.
-    pub fn fields(&self) -> [(&'static str, String); 18] {
+    pub fn fields(&self) -> [(&'static str, String); 19] {
         let time = |t: Option<u64>| t.map(|t| t.to_string()).unwrap_or_default();
         [
             ("STATUS_VERSION", STATUS_VERSION.to_string()),
@@ -242,6 +246,7 @@ impl Status {
             ("DNS_SKIPPED", self.dns_skipped.to_string()),
             ("UNPARSED", self.unparsed.to_string()),
             ("UNKNOWN_SLOTS", self.unknown_slots.to_string()),
+            ("BAD_KEYS", self.bad_keys.to_string()),
         ]
     }
 
@@ -461,6 +466,7 @@ struct JsonStatus<'a> {
     floor: u64,
     keys: u64,
     dns_skipped: u64,
+    bad_keys: u64,
     last_good: Option<u64>,
     age_secs: Option<u64>,
     stale: Option<bool>,
@@ -480,7 +486,7 @@ struct JsonCounters {
 
 /// The output of `status --json`: one line, a JSON object, then a newline.
 ///
-/// The keys are `loaded`, `epoch`, `allowed_v4`, `allowed_v6`, `static` (both static sets), `floor`, `keys`, `dns_skipped`, `last_good`, `age_secs`, `stale`, `stale_since`, `stale_reason` and `counters`, an object of `accepted` and `dropped` packet counts.
+/// The keys are `loaded`, `epoch`, `allowed_v4`, `allowed_v6`, `static` (both static sets), `floor`, `keys`, `dns_skipped`, `bad_keys`, `last_good`, `age_secs`, `stale`, `stale_since`, `stale_reason` and `counters`, an object of `accepted` and `dropped` packet counts.
 /// A value that is not known is `null`, as is an empty `stale_reason`.
 /// The keys `enabled`, `persistent`, `timer` and `reason` are never present: the scripts own those facts and add them in front.
 pub fn json(
@@ -498,6 +504,7 @@ pub fn json(
         floor: status.floor,
         keys: status.keys,
         dns_skipped: status.dns_skipped,
+        bad_keys: status.bad_keys,
         last_good: status.last_good,
         age_secs: age_secs(status, now),
         stale: is_stale(status, now),
@@ -645,6 +652,7 @@ mod tests {
             dns_skipped: 3,
             unparsed: 1,
             unknown_slots: 4,
+            bad_keys: 5,
         }
     }
 
@@ -653,7 +661,7 @@ mod tests {
         let (text, invalid) = Status::default().render();
         assert!(invalid.is_empty());
         let expected = format!(
-            "STATUS_VERSION=1\nTOOL_VERSION={TOOL_VERSION}\nRESULT=\nLAST_RUN=\nLAST_GOOD=\nEPOCH=\nEPOCH_DURATION=21600\nSTALE_SINCE=\nSTALE_REASON=\nALLOWED_V4=0\nALLOWED_V6=0\nSTATIC_V4=0\nSTATIC_V6=0\nFLOOR=0\nKEYS=0\nDNS_SKIPPED=0\nUNPARSED=0\nUNKNOWN_SLOTS=0\n"
+            "STATUS_VERSION=1\nTOOL_VERSION={TOOL_VERSION}\nRESULT=\nLAST_RUN=\nLAST_GOOD=\nEPOCH=\nEPOCH_DURATION=21600\nSTALE_SINCE=\nSTALE_REASON=\nALLOWED_V4=0\nALLOWED_V6=0\nSTATIC_V4=0\nSTATIC_V6=0\nFLOOR=0\nKEYS=0\nDNS_SKIPPED=0\nUNPARSED=0\nUNKNOWN_SLOTS=0\nBAD_KEYS=0\n"
         );
         assert_eq!(text, expected);
     }
@@ -725,7 +733,7 @@ mod tests {
         assert_eq!(invalid, ["TOOL_VERSION", "STALE_REASON"]);
         assert!(text.contains("\nTOOL_VERSION=invalid\n"), "{text}");
         assert!(text.contains("\nSTALE_REASON=invalid\n"), "{text}");
-        assert_eq!(text.lines().count(), 18, "{text}");
+        assert_eq!(text.lines().count(), 19, "{text}");
         for line in text.lines() {
             let (_, value) = line.split_once('=').unwrap_or(("", "="));
             assert!(is_valid_value(value), "{line}");
@@ -885,7 +893,7 @@ mod tests {
             line,
             concat!(
                 r#"{"loaded":true,"epoch":42,"allowed_v4":120,"allowed_v6":7,"static":3,"floor":9,"keys":64,"#,
-                r#""dns_skipped":3,"last_good":1762299700,"age_secs":100,"stale":false,"stale_since":1762299800,"#,
+                r#""dns_skipped":3,"bad_keys":5,"last_good":1762299700,"age_secs":100,"stale":false,"stale_since":1762299800,"#,
                 r#""stale_reason":"rpc-error--32001","busy_since":1762299500,"busy_runs":2,"counters":{"accepted":12,"dropped":7}}"#,
                 "\n"
             )
@@ -902,6 +910,7 @@ mod tests {
             "floor",
             "keys",
             "dns_skipped",
+            "bad_keys",
             "last_good",
             "age_secs",
             "stale",
@@ -930,7 +939,7 @@ mod tests {
             json(&Status::default(), &Live::default(), None, NOW)?,
             concat!(
                 r#"{"loaded":null,"epoch":null,"allowed_v4":0,"allowed_v6":0,"static":0,"floor":0,"keys":0,"#,
-                r#""dns_skipped":0,"last_good":null,"age_secs":null,"stale":null,"stale_since":null,"#,
+                r#""dns_skipped":0,"bad_keys":0,"last_good":null,"age_secs":null,"stale":null,"stale_since":null,"#,
                 r#""stale_reason":null,"busy_since":null,"busy_runs":null,"counters":{"accepted":null,"dropped":null}}"#,
                 "\n"
             )
