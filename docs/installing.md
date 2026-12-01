@@ -56,6 +56,14 @@ The boot unit is a no-op until the first sync has written `current.nft`.
 The sync unit treats a stale run (exit 3) and a busy one (exit 4) as success, so a node restart never leaves a failed unit; the third busy run in a row exits 2 as `lock-stuck`, so a lock held for about 15 minutes does fail it.
 `firewall-setup.sh --p2p-committee off` disables the three units, deletes the table and removes the state dir under the state-dir lock, and never runs the binary.
 
+## Moving a host between networks
+
+A host that ran the tool on another network must run `firewall-setup.sh --p2p-committee off` before the new `on`.
+`off` removes the state dir, with `state.json` and `current.nft` in it.
+Before `on`, confirm that `/etc/telcoin/bootstrap-peers.yaml` is the file of the new network: `on` captures the floor from it.
+A state dir left from the other network makes every timer run fail with `STALE_REASON=epoch-regressed` and exit 2 until the operator runs `off`.
+This happens when the epoch of the new network is more than 3 epochs below the epoch of the old one.
+
 ## Verify a release by hand
 
 Check a release before extracting or running anything from it.

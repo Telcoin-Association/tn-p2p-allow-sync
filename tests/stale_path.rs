@@ -645,6 +645,82 @@ fn require_authoritative_still_takes_the_stale_path_on_a_local_error() -> TestRe
 }
 
 #[test]
+fn a_snapshot_more_than_the_ttl_below_the_applied_epoch_is_a_local_error_unless_refused()
+-> TestResult {
+    let mut bed = Bed::new("far-regressed")?;
+    let keys = |epoch: u64| {
+        primary_only(
+            epoch,
+            vec![
+                entry(0x11, &[ip4("203.0.113.10")]),
+                entry(0x22, &[ip4("198.51.100.7")]),
+            ],
+        )
+    };
+    let snapshot_only = |epoch: u64| vec![fake_rpc::result(&keys(epoch).to_string())];
+    // the state dir of another network, applied at epoch 400
+    let counts = "epoch=400 v4=2 v6=0 static=0 floor=0 keys=2 dns_skipped=0 unparsed=0";
+    let ran = bed.sync(answers(&keys(400)))?;
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert_eq!(ran.stdout, format!("result=applied reason= {counts}\n"));
+    let table = bed.nft.table()?;
+    let last_good = bed.status_value("LAST_GOOD")?;
+    let kept = Kept::now(&bed)?;
+
+    // the first run of `on` asks with --require-authoritative: refused, exit 1, nothing written
+    let status = bed.stamp("status")?;
+    let before = bed.calls()?;
+    let ran = bed.run_with(snapshot_only(40), &["sync", "--require-authoritative"])?;
+    assert_eq!(ran.code, Some(1), "{ran:?}");
+    assert_eq!(
+        ran.stdout,
+        format!("result=stale reason=epoch-regressed {counts}\n")
+    );
+    assert_eq!(ran.events(), ["refused reason=epoch-regressed"], "{ran:?}");
+    assert_eq!(bed.calls_since(before)?, [TABLES]);
+    assert_eq!(bed.stamp("status")?, status);
+    assert_eq!(Kept::now(&bed)?, kept);
+
+    // a timer run 360 epochs below: the stale path keeps the table, and the run fails with exit 2
+    let asked = bed.rpc.requests().len();
+    let before = bed.calls()?;
+    let ran = bed.sync(snapshot_only(40))?;
+    assert_eq!(ran.code, Some(2), "{ran:?}");
+    assert_eq!(
+        ran.stdout,
+        format!("result=error reason=epoch-regressed {counts}\n")
+    );
+    assert_eq!(
+        ran.events(),
+        [
+            "error reason=epoch-regressed action=kept detail=\"snapshot epoch 40 is below the applied epoch 400 by more than 3 epochs\""
+        ],
+        "{ran:?}"
+    );
+    // the node is asked for the snapshot only, and the stale path lists the tables again
+    assert_eq!(bed.methods_since(asked), ["tn_admissionSnapshot"]);
+    assert_eq!(bed.calls_since(before)?, [TABLES, TABLES]);
+    assert_eq!(bed.nft.table()?, table);
+    assert_eq!(Kept::now(&bed)?, kept);
+    let status = bed.status()?;
+    let value = |key: &str| status.get(key).map(String::as_str);
+    assert_eq!(value("RESULT"), Some("error"));
+    assert_eq!(value("STALE_REASON"), Some("epoch-regressed"));
+    assert!(value("STALE_SINCE").is_some_and(|since| !since.is_empty()));
+    assert_eq!(value("LAST_GOOD"), Some(last_good.as_str()));
+    assert_eq!(value("EPOCH"), Some("400"));
+
+    // the next timer run fails the same way and leaves STALE_SINCE as the first one set it
+    bed.edit_status("STALE_SINCE", "1000")?;
+    let ran = bed.sync(snapshot_only(40))?;
+    assert_eq!(ran.code, Some(2), "{ran:?}");
+    assert_eq!(bed.status_value("STALE_SINCE")?, "1000");
+    assert_eq!(bed.status_value("RESULT")?, "error");
+    assert_eq!(Kept::now(&bed)?, kept);
+    Ok(())
+}
+
+#[test]
 fn a_stale_run_changes_only_the_status_keys_the_contract_names() -> TestResult {
     /// The keys whose values differ between `before` and `after`, in file order; both must hold the same keys in the same order.
     fn changed(before: &[(String, String)], after: &[(String, String)]) -> Vec<String> {

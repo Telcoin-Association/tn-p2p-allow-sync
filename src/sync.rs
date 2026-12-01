@@ -6,6 +6,7 @@
 //! 2. The config, the floor and `state.json` are read; an invalid one is a local error (`config-invalid`, `floor-invalid`, `state-invalid`, exit 2), and a missing floor is an empty one with a `floor-missing` warning.
 //! 3. nft must list its tables (`nft-unavailable`, exit 2, nothing touched); a missing CAP_NET_ADMIN shows up here, before anything is applied.
 //! 4. The snapshot is fetched, validated and folded into memory; a snapshot that is not authoritative, a regressed epoch and an empty dynamic set are stale (exit 3).
+//!    A snapshot more than [`memory::TTL_EPOCHS`] epochs below the applied one is a local error instead (`epoch-regressed`, exit 2): the state dir is from another network or another history.
 //! 5. The program is rendered.
 //!    When it equals `current.nft` and the live table holds exactly the desired sets, chain `input` as the program declares it with the program's five rules, and both counters, nft is not run; otherwise the program is staged in `.current.nft.new`, loaded with `nft -f` and renamed to `current.nft`.
 //!    A table that is gone by the time it is listed, deleted while the node was being asked, is loaded again the same way, and so is one whose listing the parser cannot read, with a `listing-unreadable` warning.
@@ -13,6 +14,7 @@
 //!
 //! The stale path, which every exit 3 and every local error takes, lists the tables again unless the run has just loaded the program, keeps a present table as it is, reloads `current.nft` when the table is gone, never writes `state.json` or `current.nft`, and records the reason in `status` with `STALE_SINCE` set only once.
 //! With `--require-authoritative` a stale run is refused instead: exit 1 with nothing written, not even `status`.
+//! So is an `epoch-regressed` beyond the TTL, which the install's first run of `on` meets when the state dir comes from another network.
 //!
 //! Every run that wrote `status`, or was refused, prints one [`summary`] line on stdout; log lines go to stderr through [`Log`].
 
@@ -30,7 +32,7 @@ use crate::cli::Exit;
 use crate::config::{self, Config, ConfigError};
 use crate::fsutil::{self, FsError, Lock, StateDir};
 use crate::log::{Line, Log, Priority};
-use crate::memory::{self, State};
+use crate::memory::{self, MemoryError, Regression, State};
 use crate::nft::{Chain, Element, Expr, Listing, Nft, NftError};
 use crate::render::{self, Program};
 use crate::rpc::{RpcClient, RpcError};
@@ -653,7 +655,26 @@ impl<O: Write, E: Write> Run<'_, O, E> {
             Err(reason) => return self.stale(&reason),
         };
         if let Err(e) = memory::apply(&mut state, &snap) {
-            return self.stale(e.token());
+            return match e {
+                MemoryError::StateInvalid | MemoryError::EpochRegressed(Regression::WithinTtl) => {
+                    self.stale(e.token())
+                }
+                // a state dir from another network or another history: a stale exit 3 would keep
+                // the old allow sets for as long as the gap lasts, with a timer that counts it a success
+                MemoryError::EpochRegressed(Regression::BeyondTtl) => {
+                    if self.require_authoritative {
+                        self.stale(e.token())
+                    } else {
+                        let detail = format!(
+                            "snapshot epoch {} is below the applied epoch {} by more than {} epochs",
+                            snap.epoch,
+                            state.epoch,
+                            memory::TTL_EPOCHS
+                        );
+                        self.local_error(&Failure::new(e.token(), &detail), Known::Unknown)
+                    }
+                }
+            };
         }
         log_absorbed(self.log, &snap.warnings);
         self.epoch_duration = fetch_epoch_duration(&rpc, self.log);
@@ -927,6 +948,7 @@ pub struct RenderOptions<'a> {
 ///
 /// Memory comes from `state.json` and is updated in memory only.
 /// A snapshot that is not authoritative, a regressed epoch and an empty dynamic set are refused with exit 1 and no program; the summary then says `result=stale` with the reason, and its epoch and counts are those of memory as `state.json` holds it.
+/// A regressed epoch is refused however far below it is: `render` takes no lock and writes nothing, so the local error `sync` makes of a regression beyond [`memory::TTL_EPOCHS`] does not apply.
 /// The summary of a printed program says `result=rendered`.
 /// The summary is the run's closing line, so the log's cap never drops it.
 /// With `--check`, nft must list its tables before anything else happens and must accept the program, or the run exits 2 without printing it.

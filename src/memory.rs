@@ -14,6 +14,9 @@
 //!
 //! The dynamic part of the allow set is [`allow_ips`], every address memory holds.
 //!
+//! A snapshot below the applied epoch is [`MemoryError::EpochRegressed`], and its [`Regression`] says how far below.
+//! By [`TTL_EPOCHS`] or less, a node restarted from a slightly older checkpoint; by more, the state comes from another network or another history.
+//!
 //! `state.json` is the canonical form of a [`State`]: compact JSON plus a newline, such as `{"version":1,"epoch":42,"keys":{"0x<192 lowercase hex>":{"primary":{"absent":0,"ips":{"192.0.2.10":42}}}}}`.
 //! Every map is ordered: keys by bytes, which is the order of their lowercase hex; swarms by name; IPs with IPv4 before IPv6 and by value within a family, never by text.
 //! The IP order is std's own order of `IpAddr`, which compares the family first and then the address octets.
@@ -94,16 +97,27 @@ pub enum MemoryError {
     ///
     /// The sync exits 2 without touching the table; the recovery is `off` then `on`.
     StateInvalid,
-    /// The snapshot's epoch is below the state's, so the snapshot is stale and the state was left untouched.
-    EpochRegressed,
+    /// The snapshot's epoch is below the state's, and the state was left untouched; the [`Regression`] says how far below.
+    ///
+    /// Within the TTL the sync is stale, exit 3; beyond it the sync is a local error, exit 2.
+    EpochRegressed(Regression),
+}
+
+/// How far a snapshot's epoch is below the applied one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Regression {
+    /// Below the applied epoch by [`TTL_EPOCHS`] or less: a node restarted from a slightly older checkpoint. The run is stale, exit 3.
+    WithinTtl,
+    /// Below the applied epoch by more than [`TTL_EPOCHS`]: the state dir is from another network or another history. The run is a local error, exit 2.
+    BeyondTtl,
 }
 
 impl MemoryError {
-    /// The `STALE_REASON` token: `state-invalid` or `epoch-regressed`.
+    /// The `STALE_REASON` token: `state-invalid`, or `epoch-regressed` for both regressions.
     pub const fn token(&self) -> &'static str {
         match self {
             Self::StateInvalid => "state-invalid",
-            Self::EpochRegressed => "epoch-regressed",
+            Self::EpochRegressed(_) => "epoch-regressed",
         }
     }
 }
@@ -186,11 +200,17 @@ fn live(epoch: u64, seen: u64) -> bool {
 /// Folds the snapshot into memory under the rules in the module documentation, for E = [`Snapshot::epoch`].
 ///
 /// A snapshot below the state's epoch is [`MemoryError::EpochRegressed`] and leaves `state` untouched.
+/// The regression is [`Regression::BeyondTtl`] when the snapshot is more than [`TTL_EPOCHS`] below, and [`Regression::WithinTtl`] otherwise.
 /// An equal epoch is the normal case of the runs within one epoch.
 /// The entries' IPs are taken as the snapshot holds them, already through [`canonical_ip`].
 pub fn apply(state: &mut State, snap: &Snapshot) -> Result<ApplyOutcome, MemoryError> {
     if snap.epoch < state.epoch {
-        return Err(MemoryError::EpochRegressed);
+        let regression = if state.epoch.saturating_sub(snap.epoch) > TTL_EPOCHS {
+            Regression::BeyondTtl
+        } else {
+            Regression::WithinTtl
+        };
+        return Err(MemoryError::EpochRegressed(regression));
     }
     let epoch = snap.epoch;
     let mut outcome = ApplyOutcome::default();
@@ -826,7 +846,10 @@ mod tests {
                 ("worker-0", true, &[(K2, &[D])]),
             ],
         );
-        assert_eq!(apply(&mut state, &older), Err(MemoryError::EpochRegressed));
+        assert_eq!(
+            apply(&mut state, &older),
+            Err(MemoryError::EpochRegressed(Regression::WithinTtl))
+        );
         assert_eq!(serialize(&state), bytes);
         assert_eq!(state, before);
         Ok(())
@@ -1048,8 +1071,40 @@ mod tests {
     #[test]
     fn tokens_follow_the_contract() {
         assert_eq!(MemoryError::StateInvalid.token(), "state-invalid");
-        assert_eq!(MemoryError::EpochRegressed.token(), "epoch-regressed");
         assert_eq!(MemoryError::StateInvalid.to_string(), "state-invalid");
-        assert_eq!(MemoryError::EpochRegressed.to_string(), "epoch-regressed");
+        for regression in [Regression::WithinTtl, Regression::BeyondTtl] {
+            let error = MemoryError::EpochRegressed(regression);
+            assert_eq!(error.token(), "epoch-regressed", "{regression:?}");
+            assert_eq!(error.to_string(), "epoch-regressed", "{regression:?}");
+        }
+    }
+
+    #[test]
+    fn a_regression_beyond_the_ttl_is_told_apart_and_changes_nothing() -> TestResult {
+        let mut state = State::default();
+        apply(&mut state, &primary(42, &[(K1, &[A])]))?;
+        let before = state.clone();
+        let bytes = serialize(&state);
+        // TTL_EPOCHS below is the deepest regression within the TTL; one more is beyond it
+        let cases = [
+            (41, Regression::WithinTtl),
+            (39, Regression::WithinTtl),
+            (38, Regression::BeyondTtl),
+            (0, Regression::BeyondTtl),
+        ];
+        for (epoch, regression) in cases {
+            assert_eq!(
+                apply(&mut state, &primary(epoch, &[(K2, &[B])])),
+                Err(MemoryError::EpochRegressed(regression)),
+                "{epoch}"
+            );
+            assert_eq!(serialize(&state), bytes, "{epoch}");
+            assert_eq!(state, before, "{epoch}");
+        }
+        // an equal epoch is the normal case and applies
+        apply(&mut state, &primary(42, &[(K2, &[B])]))?;
+        assert_eq!(state.epoch, 42);
+        assert_eq!(ips(&state, K2, "primary"), Some(BTreeMap::from([(B, 42)])));
+        Ok(())
     }
 }

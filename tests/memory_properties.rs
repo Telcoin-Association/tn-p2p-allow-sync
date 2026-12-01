@@ -20,7 +20,8 @@
 //! - `additions_only_swarm_never_strikes_or_removes` (rule 4): under a swarm the snapshot lacks or holds as
 //!   non-authoritative, a remembered key keeps its strike count and loses addresses only to the TTL.
 //! - `epoch_is_monotone_and_a_regressed_snapshot_changes_nothing`: a snapshot below the state's epoch is
-//!   [`MemoryError::EpochRegressed`] and leaves the state byte-identical; any other moves the epoch to its own.
+//!   [`MemoryError::EpochRegressed`], [`Regression::BeyondTtl`] exactly when it is more than [`TTL_EPOCHS`] below, and
+//!   leaves the state byte-identical; any other moves the epoch to its own.
 //! - `reapplying_a_snapshot_only_completes_its_strikes`: a second run of the same snapshot removes exactly the
 //!   memories its first run struck and changes nothing else, and a third run changes nothing at all.
 //! - `allow_ips_is_every_remembered_address`: [`allow_ips`] is the union of every remembered address, each one its
@@ -45,8 +46,8 @@ use serde_json::{Value, json};
 use support::rng::Rng;
 use tn_p2p_allow_sync::addr::canonical_ip;
 use tn_p2p_allow_sync::memory::{
-    ApplyOutcome, MemoryError, STRIKES, State, SwarmMemory, TTL_EPOCHS, allow_ips, apply,
-    load_state, serialize,
+    ApplyOutcome, MemoryError, Regression, STRIKES, State, SwarmMemory, TTL_EPOCHS, allow_ips,
+    apply, load_state, serialize,
 };
 use tn_p2p_allow_sync::snapshot::{self, BlsKey, Entry, Snapshot, SnapshotError};
 
@@ -440,7 +441,7 @@ impl Gen {
         })
     }
 
-    /// The next run's epoch: the same in half the runs, one more in 30%, 2 to 5 more in 12%, and 1 to 3 below the
+    /// The next run's epoch: the same in half the runs, one more in 30%, 2 to 5 more in 12%, and 1 to 5 below the
     /// node's epoch in 8% (clamped at 0), which does not move the node's epoch.
     fn next_epoch(&mut self) -> Res<u64> {
         let step = match self.rng.below(100) {
@@ -448,7 +449,7 @@ impl Gen {
             50..80 => 1,
             80..92 => self.rng.below(4).checked_add(2).ok_or("step overflow")?,
             _ => {
-                let back = self.rng.below(3).saturating_add(1);
+                let back = self.rng.below(5).saturating_add(1);
                 return Ok(self.epoch.saturating_sub(back));
             }
         };
@@ -1082,7 +1083,8 @@ fn additions_only_swarm_never_strikes_or_removes() -> TestResult {
     Ok(())
 }
 
-/// `state.epoch` is monotone: a snapshot below it is `EpochRegressed` and the state stays byte-identical; any other
+/// `state.epoch` is monotone: a snapshot below it is `EpochRegressed`, `BeyondTtl` exactly when it is more than
+/// `TTL_EPOCHS` below, and the state stays byte-identical; any other
 /// snapshot, equal epochs included, is applied and the state's epoch becomes its epoch.
 #[test]
 fn epoch_is_monotone_and_a_regressed_snapshot_changes_nothing() -> TestResult {
@@ -1108,11 +1110,19 @@ fn epoch_is_monotone_and_a_regressed_snapshot_changes_nothing() -> TestResult {
                         "a later epoch"
                     });
                 }
-                Err(MemoryError::EpochRegressed) => {
+                Err(MemoryError::EpochRegressed(regression)) => {
                     assert!(
                         epoch < applied,
                         "{}",
                         fold.fail(format_args!("epoch {epoch} refused over {applied}"))
+                    );
+                    assert_eq!(
+                        regression == Regression::BeyondTtl,
+                        applied.saturating_sub(epoch) > TTL_EPOCHS,
+                        "{}",
+                        fold.fail(format_args!(
+                            "epoch {epoch} below {applied} is {regression:?}"
+                        ))
                     );
                     assert_eq!(
                         serialize(fold.after),
@@ -1126,16 +1136,24 @@ fn epoch_is_monotone_and_a_regressed_snapshot_changes_nothing() -> TestResult {
                         "{}",
                         fold.fail("a regressed snapshot changed the state")
                     );
-                    tally.bump("a regressed epoch");
+                    tally.bump(match regression {
+                        Regression::WithinTtl => "a regression within the TTL",
+                        Regression::BeyondTtl => "a regression beyond the TTL",
+                    });
                 }
-                Err(error) => {
+                Err(error @ MemoryError::StateInvalid) => {
                     return Err(fold.fail(format_args!("apply failed: {error}")).into());
                 }
             }
             Ok(())
         })
     })?;
-    tally.require(&["the same epoch", "a later epoch", "a regressed epoch"]);
+    tally.require(&[
+        "the same epoch",
+        "a later epoch",
+        "a regression within the TTL",
+        "a regression beyond the TTL",
+    ]);
     Ok(())
 }
 

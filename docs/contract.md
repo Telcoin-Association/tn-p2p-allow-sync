@@ -86,8 +86,8 @@ nft refusing a call for lack of privilege is exit 2 with `nft: operation not per
 | Exit | `sync` | `check` | `status` | `render` | `capture-floor` |
 |---|---|---|---|---|---|
 | 0 | applied, or already loaded | `ok` | printed | program printed | `floor` written |
-| 1 | `--require-authoritative` only: any exit-3 reason, nothing written | `missing`, `absent` or `dormant` | never | a stale reason, no program | never |
-| 2 | usage, local error, unsafe state dir, nft unavailable, lock stuck | usage, unsafe state dir, `config-invalid`, `nft-unavailable`, stdout failed | usage, unsafe state dir, stdout failed | usage, unsafe state dir, invalid input, `nft-unavailable` or `nft-check-failed` with `--check`, stdout failed | usage, unsafe state dir, unreadable input, write failed |
+| 1 | `--require-authoritative` only: any exit-3 reason or `epoch-regressed` beyond the TTL, nothing written | `missing`, `absent` or `dormant` | never | a stale reason, no program | never |
+| 2 | usage, local error, `epoch-regressed` beyond the TTL, unsafe state dir, nft unavailable, lock stuck | usage, unsafe state dir, `config-invalid`, `nft-unavailable`, stdout failed | usage, unsafe state dir, stdout failed | usage, unsafe state dir, invalid input, `nft-unavailable` or `nft-check-failed` with `--check`, stdout failed | usage, unsafe state dir, unreadable input, write failed |
 | 3 | stale, last-good program kept | `stale` or `behind`: cannot judge | never | never | never |
 | 4 | busy: the lock is held, fewer than 3 runs in a row | never | never | never | busy after 30 s |
 | 101 | panic, a bug | panic | panic | panic | panic |
@@ -214,6 +214,11 @@ The result is validated whole; the first fault in this order makes the whole sna
 
 The snapshot's epoch is the primary's `tracked_epoch`, the epoch whose pool it lists; the top-level `epoch` is not used.
 A snapshot whose epoch is below the last applied epoch is `epoch-regressed`; an equal epoch is the normal case of the runs within one epoch.
+A regression by 3 epochs or less, the TTL, is stale: exit 3, as after a node that restarted from a slightly older checkpoint.
+A regression by more than the TTL is a local error: `RESULT=error` with `STALE_REASON=epoch-regressed`, exit 2, and the table is left as it is.
+Such a gap means that the state dir comes from another network or another history, so the sync unit fails and the old allow sets do not stay in place unseen.
+`--require-authoritative` refuses both with exit 1.
+The recovery for a host that ran on another network is `off`, then `on`.
 A primary `tracked_epoch` above its `admission.epoch` is accepted, and counted as one `pool-ahead` warning.
 
 A worker swarm is authoritative when it is available, its `tracked_epoch` is not null and not below its `admission.epoch`, and its `admission` is not null and has a fallback of null or `Unresolved`.
@@ -445,7 +450,7 @@ In the order that decides what a run may touch:
 1. The state dir passes its checks (`state-dir-invalid`) and the lock is free (busy, exit 4, or `lock-stuck`, exit 2, on the third busy run in a row); otherwise nothing is touched but the busy mark `busy`.
 2. `config`, `floor` and `state.json` are read; an invalid one is a local error.
 3. nft lists its tables (`nft-unavailable`, exit 2, a local error: `status` is written and the table is not touched).
-4. The snapshot is fetched, validated and folded into memory; a snapshot that is not authoritative, a regressed epoch and an empty dynamic set are stale.
+4. The snapshot is fetched, validated and folded into memory; a snapshot that is not authoritative, a regressed epoch and an empty dynamic set are stale, and an epoch regressed by more than the TTL is a local error (exit 2).
 5. The program is rendered and applied, or found already loaded ([Idempotence](#idempotence)).
 6. `state.json` is written when its bytes changed, then `status`, then the stdout line.
 
@@ -490,7 +495,7 @@ Every token below appears as `STALE_REASON` in `status`, as `reason=` on the std
 | `fallback-stale` | the primary's fallback is `Stale` | 3 | `stale` |
 | `fallback-contradictory` | the primary's fallback is `Contradictory` | 3 | `stale` |
 | `fallback-unknown` | the primary's fallback is a value this build does not know | 3 | `stale` |
-| `epoch-regressed` | the snapshot's epoch is below the applied epoch; it clears by itself once the node's tracked epoch is back at or above the applied one, as after a node whose startup record sync failed replays old epochs; after a far-future `tracked_epoch` was accepted once, every honest snapshot regresses, it never clears, and the recovery is `off`, then `on` | 3 | `stale` |
+| `epoch-regressed` | the snapshot's epoch is below the applied epoch; it clears by itself once the node's tracked epoch is back at or above the applied one, as after a node whose startup record sync failed replays old epochs; after a far-future `tracked_epoch` was accepted once, every honest snapshot regresses, it never clears, and the recovery is `off`, then `on`; a regression by more than 3 epochs is a local error instead, `RESULT=error` and exit 2 | 3 | `stale` |
 | `empty-set` | memory holds no address after the snapshot | 3 | `stale` |
 | `config-invalid` | `config` is missing, unreadable or breaks the grammar | 2 | `error` |
 | `floor-invalid` | `floor` is unreadable or malformed; for `capture-floor`, an input it cannot read | 2 | `error` |
