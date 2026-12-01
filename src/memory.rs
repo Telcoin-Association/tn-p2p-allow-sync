@@ -6,11 +6,12 @@
 //! 1. Every IP of every entry, in every swarm, gets `seen = E`.
 //! 2. A remembered address stays while `E - seen` is below [`TTL_EPOCHS`].
 //!    A key listed with `source: unresolved`, or with no address, keeps its last-known addresses at E, E+1 and E+2 and loses them at E+3.
-//! 3. A key that an authoritative swarm no longer lists gets an `absent` strike for that swarm, and once it has [`STRIKES`] strikes its memory for that swarm is removed.
-//!    Strikes count consecutive authoritative runs that omit the key, not epochs: a key missing from two consecutive 5-minute runs at the same epoch is removed.
+//! 3. When an authoritative swarm that skipped no entry no longer lists a key, the key gets an `absent` strike for that swarm, and once it has [`STRIKES`] strikes its memory for that swarm is removed.
+//!    Strikes count consecutive such runs that omit the key, not epochs: a key missing from two consecutive 5-minute runs at the same epoch is removed.
 //!    A listing of the key in that swarm, authoritative or not, resets the count to 0.
 //!    A stale run never reaches [`apply`], so it neither strikes nor resets.
-//! 4. A swarm the snapshot does not hold, or holds as non-authoritative, is additions-only: its entries refresh `seen` and reset strikes, the keys it does not list get no strike, and its memory is kept subject only to the TTL.
+//! 4. A swarm the snapshot does not hold, holds as non-authoritative, or holds with an entry it skipped for a bad key ([`snapshot::Swarm::skipped`]) is additions-only: its entries refresh `seen` and reset strikes, the keys it does not list get no strike and keep their strike count, and its memory is kept subject only to the TTL.
+//!    A skipped entry may be a key the swarm still holds, so the omissions of such a swarm prove nothing.
 //!
 //! The dynamic part of the allow set is [`allow_ips`], every address memory holds.
 //!
@@ -37,7 +38,7 @@ pub const STATE_VERSION: u32 = 1;
 /// How many epochs a remembered address outlives its last listing: it stays while `E - seen` is below this.
 pub const TTL_EPOCHS: u64 = 3;
 
-/// How many consecutive authoritative runs of a swarm must omit a key before its memory for that swarm is removed.
+/// How many consecutive runs of a swarm, each authoritative and without a skipped entry, must omit a key before its memory for that swarm is removed.
 pub const STRIKES: u8 = 2;
 
 /// Everything the sync remembers between runs, the content of `state.json`.
@@ -69,7 +70,7 @@ impl Default for State {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmMemory {
-    /// Consecutive authoritative runs of the swarm that omitted the key: 0 while it is listed, at most `STRIKES - 1` in a stored state.
+    /// Consecutive runs of the swarm, each authoritative and without a skipped entry, that omitted the key: 0 while it is listed, at most `STRIKES - 1` in a stored state.
     pub absent: u8,
     /// Every remembered address with its `seen` epoch, the epoch it was last listed.
     pub ips: BTreeMap<IpAddr, u64>,
@@ -235,11 +236,10 @@ pub fn apply(state: &mut State, snap: &Snapshot) -> Result<ApplyOutcome, MemoryE
 
     for (key, swarms) in &mut state.keys {
         swarms.retain(|name, memory| {
-            // rule 3; a swarm the snapshot lacks or holds as non-authoritative strikes nothing (rule 4)
-            let omitted = snap
-                .swarms
-                .get(name)
-                .is_some_and(|swarm| swarm.authoritative && !swarm.entries.contains_key(key));
+            // rule 3; a swarm the snapshot lacks, holds as non-authoritative or holds with a skipped entry strikes nothing (rule 4)
+            let omitted = snap.swarms.get(name).is_some_and(|swarm| {
+                swarm.authoritative && swarm.skipped == 0 && !swarm.entries.contains_key(key)
+            });
             if omitted {
                 memory.absent = memory.absent.saturating_add(1);
                 if memory.absent >= STRIKES {
@@ -304,8 +304,12 @@ mod tests {
     /// One swarm of a test snapshot: its name, whether it is authoritative, and each key with its addresses.
     type SwarmSpec<'a> = (&'a str, bool, &'a [(BlsKey, &'a [IpAddr])]);
 
+    /// One run of a test primary: its epoch, and each key with its addresses.
+    type PrimaryRun<'a> = (u64, &'a [(BlsKey, &'a [IpAddr])]);
+
     const K1: BlsKey = key(0x11);
     const K2: BlsKey = key(0x22);
+    const K3: BlsKey = key(0x33);
     const A: IpAddr = v4(192, 0, 2, 10);
     const B: IpAddr = v4(198, 51, 100, 7);
     const C: IpAddr = v4(203, 0, 113, 5);
@@ -343,6 +347,7 @@ mod tests {
                     authoritative: *authoritative,
                     tracked_epoch: authoritative.then_some(epoch),
                     entries,
+                    skipped: 0,
                 };
                 (String::from(*name), swarm)
             })
@@ -357,6 +362,35 @@ mod tests {
     /// A snapshot holding only the primary swarm.
     fn primary(epoch: u64, entries: &[(BlsKey, &[IpAddr])]) -> Snapshot {
         snapshot(epoch, &[("primary", true, entries)])
+    }
+
+    /// A snapshot holding only the primary swarm, authoritative, which skipped one entry for a bad key.
+    fn primary_skipped(epoch: u64, entries: &[(BlsKey, &[IpAddr])]) -> Snapshot {
+        let Snapshot {
+            epoch,
+            swarms,
+            warnings,
+        } = primary(epoch, entries);
+        let swarms = swarms
+            .into_iter()
+            .map(|(name, swarm)| {
+                (
+                    name,
+                    Swarm {
+                        skipped: 1,
+                        ..swarm
+                    },
+                )
+            })
+            .collect();
+        Snapshot {
+            epoch,
+            swarms,
+            warnings: Warnings {
+                bad_keys: 1,
+                ..warnings
+            },
+        }
     }
 
     fn ips(state: &State, key: BlsKey, swarm: &str) -> Option<BTreeMap<IpAddr, u64>> {
@@ -755,6 +789,60 @@ mod tests {
         assert_eq!(ips(&state, K2, "primary"), Some(BTreeMap::from([(B, 42)])));
         apply(&mut state, &primary(43, &[(K1, &[A])]))?;
         assert!(!state.keys.contains_key(&K2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_skipped_an_entry_strikes_nothing() -> TestResult {
+        let mut state = State::default();
+        apply(&mut state, &primary(42, &[(K1, &[A]), (K2, &[B])]))?;
+        // K2's key stops parsing: the primary lists K1 alone and skipped one entry, three runs in a row
+        let runs: [PrimaryRun<'_>; 3] = [
+            (42, &[(K1, &[A])]),
+            (43, &[(K1, &[A])]),
+            (44, &[(K1, &[A]), (K3, &[C])]),
+        ];
+        runs.into_iter()
+            .try_for_each(|(epoch, entries)| -> TestResult {
+                apply(&mut state, &primary_skipped(epoch, entries))?;
+                assert_eq!(absent(&state, K2, "primary"), Some(0), "{epoch}");
+                assert_eq!(
+                    ips(&state, K2, "primary"),
+                    Some(BTreeMap::from([(B, 42)])),
+                    "{epoch}"
+                );
+                assert_eq!(
+                    ips(&state, K1, "primary"),
+                    Some(BTreeMap::from([(A, epoch)])),
+                    "{epoch}"
+                );
+                Ok(())
+            })?;
+        assert_eq!(ips(&state, K3, "primary"), Some(BTreeMap::from([(C, 44)])));
+        assert_eq!(allow_ips(&state), BTreeSet::from([A, B, C]));
+        // two clean runs that omit K2 remove it, as before
+        apply(&mut state, &primary(44, &[(K1, &[A]), (K3, &[C])]))?;
+        assert_eq!(absent(&state, K2, "primary"), Some(1));
+        apply(&mut state, &primary(44, &[(K1, &[A]), (K3, &[C])]))?;
+        assert!(!state.keys.contains_key(&K2));
+        assert_eq!(allow_ips(&state), BTreeSet::from([A, C]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_skipped_an_entry_keeps_a_pending_strike() -> TestResult {
+        let mut state = State::default();
+        apply(&mut state, &primary(42, &[(K1, &[A]), (K2, &[B])]))?;
+        apply(&mut state, &primary(42, &[(K1, &[A])]))?;
+        assert_eq!(absent(&state, K2, "primary"), Some(1));
+        // no second strike, and no reset either
+        apply(&mut state, &primary_skipped(42, &[(K1, &[A])]))?;
+        assert_eq!(absent(&state, K2, "primary"), Some(1));
+        assert_eq!(ips(&state, K2, "primary"), Some(BTreeMap::from([(B, 42)])));
+        // a listing clears it, in a run that skipped an entry too
+        apply(&mut state, &primary_skipped(43, &[(K1, &[A]), (K2, &[B])]))?;
+        assert_eq!(absent(&state, K2, "primary"), Some(0));
+        assert_eq!(ips(&state, K2, "primary"), Some(BTreeMap::from([(B, 43)])));
         Ok(())
     }
 

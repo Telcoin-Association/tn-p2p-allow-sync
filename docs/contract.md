@@ -205,7 +205,7 @@ The result is validated whole; the first fault in this order makes the whole sna
    `tracked_epoch`, `admission`, `admission.epoch` and `admission.fallback` are present in every swarm, possibly null; a missing one is `snapshot-malformed`, in a worker swarm too.
 4. 1 to 16 swarms, each named `primary` or `worker-N` (`N` a decimal worker id from 0 to 65535 without a leading zero), each name once.
 5. At most 10000 entries per swarm.
-6. In a swarm that lists entries, at least one `bls_pubkey` is `0x` and 192 hex digits; an entry whose key is not is skipped and counted as `bad-keys`.
+6. In a swarm that lists entries, at least one `bls_pubkey` is `0x` and 192 hex digits; an entry whose key is not is skipped and counted as `bad-keys`, and its swarm is additions-only that run.
 7. The primary swarm exists and is `available: true`.
 8. The primary's `tracked_epoch` is not null.
 9. The available primary has a non-null `admission` (a null one there is `snapshot-malformed`).
@@ -224,6 +224,8 @@ A primary `tracked_epoch` above its `admission.epoch` is accepted, and counted a
 A worker swarm is authoritative when it is available, its `tracked_epoch` is not null and not below its `admission.epoch`, and its `admission` is not null and has a fallback of null or `Unresolved`.
 A worker swarm that is absent from the snapshot or not authoritative is additions-only (see [Memory](#memory)); it never makes the snapshot stale, `admission: null` and a fallback this build does not know included.
 A worker swarm that lacks one of the four keys of rule 3 is a shape fault, so the whole snapshot is `snapshot-malformed`; only a present `null` keeps a worker additions-only.
+Any swarm that skipped an entry for a bad key (rule 6), the primary included, is additions-only for that run.
+The skipped key may be one the swarm still holds, so its omissions strike nothing.
 
 The 16-swarm cap allows the primary and 15 workers, so a node with more than 15 workers is `snapshot-swarms` on every run; more workers are a deployment constraint, and the deployments run one.
 The default 8 MiB body cap binds before any count does: at roughly 600 B per entry it holds about 13000 entries over all swarms, so `rpc-body-too-large` fires before `snapshot-entries` can; the 32 MiB maximum holds about 55000, still under 16 swarms of 10000.
@@ -249,7 +251,7 @@ Faults inside a valid snapshot are absorbed, counted as occurrences over every s
 | a `dns`, `dns4`, `dns6` or `dnsaddr` multiaddr | skipped, never resolved | `dns-skipped` | `DNS_SKIPPED` |
 | any other multiaddr without a leading address | skipped | `unparsed` | `UNPARSED` |
 | the primary's pool ahead of its window | accepted | `pool-ahead` | none |
-| a `bls_pubkey` that is not `0x` and 192 hex digits | the entry is skipped | `bad-keys` | none |
+| a `bls_pubkey` that is not `0x` and 192 hex digits | the entry is skipped; the swarm strikes nothing that run | `bad-keys` | `BAD_KEYS` |
 
 Addresses: the first 32 of `multiaddrs` and the first 32 of `record_multiaddrs` both count.
 The leading `/ip4/A` or `/ip6/A` segment is parsed into an address.
@@ -319,9 +321,9 @@ Each validated snapshot of epoch E is folded in:
 
 1. Every address of every entry in every swarm gets `seen = E`, and the key's absent count in that swarm goes back to 0.
 2. A remembered address stays while `E - seen` is below 3: a key listed as `unresolved` or without addresses keeps its last-known addresses at E, E+1 and E+2 and loses them at E+3.
-3. A key that an authoritative swarm no longer lists gets one absent strike for that swarm, and its memory for that swarm is removed on the second consecutive strike.
-   Strikes count authoritative runs, not epochs, so a key missing from two consecutive 5-minute runs is removed.
-4. A swarm that is absent or not authoritative is additions-only: its entries refresh `seen` and clear strikes, the keys it omits get no strike, and its memory is kept subject only to the TTL.
+3. When an authoritative swarm that skipped no entry no longer lists a key, the key gets one absent strike for that swarm, and its memory for that swarm is removed on the second consecutive strike.
+   Strikes count such runs, not epochs, so a key missing from two consecutive 5-minute runs is removed.
+4. A swarm that is absent, not authoritative, or that skipped an entry (a bad key) is additions-only: its entries refresh `seen` and clear strikes, the keys it omits get no strike and keep their strike count, and its memory is kept subject only to the TTL.
 5. Empty maps are pruned and the state's epoch becomes E.
 
 A stale run never reaches memory, so it neither strikes nor refreshes.
@@ -589,6 +591,7 @@ When more than one verdict applies, the first of these wins: an error (exit 2), 
 | `DNS_SKIPPED` | integer | `dns*` multiaddrs in the snapshot, never resolved |
 | `UNPARSED` | integer | other multiaddrs without a leading address |
 | `UNKNOWN_SLOTS` | integer | slot names this build does not know |
+| `BAD_KEYS` | integer | entries skipped for a bad key |
 
 - Every value matches `[A-Za-z0-9._:-]*`, so a per-key regex read in bash is safe and nothing is ever unquoted.
   A value outside that grammar would be a bug in the writer; it is written as `invalid` with a `status-value-invalid key=<KEY>` warning.
@@ -601,7 +604,7 @@ When more than one verdict applies, the first of these wins: an error (exit 2), 
 
 ### `status`
 
-`status` prints the status file's 18 lines, then 9 live keys:
+`status` prints the status file's 19 lines, then 9 live keys:
 
 | Key | Value | Meaning |
 |---|---|---|
@@ -632,6 +635,7 @@ The 9 live keys are computed on every call and never written to the status file,
 | `floor` | integer | `FLOOR` |
 | `keys` | integer | `KEYS` |
 | `dns_skipped` | integer | `DNS_SKIPPED` |
+| `bad_keys` | integer | `BAD_KEYS` |
 | `last_good` | integer or null | `LAST_GOOD` |
 | `age_secs` | integer or null | `AGE_SECS` |
 | `stale` | bool or null | `STALE` |
@@ -645,7 +649,7 @@ A value that is not known is `null`, never an empty string.
 Before the first run, with the table loaded and nft working, it prints:
 
 ```json
-{"loaded":true,"epoch":null,"allowed_v4":0,"allowed_v6":0,"static":0,"floor":0,"keys":0,"dns_skipped":0,"last_good":null,"age_secs":null,"stale":null,"stale_since":null,"stale_reason":null,"counters":{"accepted":0,"dropped":0}}
+{"loaded":true,"epoch":null,"allowed_v4":0,"allowed_v6":0,"static":0,"floor":0,"keys":0,"dns_skipped":0,"bad_keys":0,"last_good":null,"age_secs":null,"stale":null,"stale_since":null,"stale_reason":null,"counters":{"accepted":0,"dropped":0}}
 ```
 
 The tool never emits the keys `enabled`, `persistent`, `timer` or `reason`.

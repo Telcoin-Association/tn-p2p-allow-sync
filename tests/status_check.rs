@@ -32,7 +32,7 @@ const EPOCH_INFO: &str = r#"{"epochId":42,"epochDuration":86400}"#;
 const SCRIPT_KEYS: [&str; 4] = ["enabled", "persistent", "timer", "reason"];
 
 /// The keys of the status file, in file order.
-const FILE_KEYS: [&str; 18] = [
+const FILE_KEYS: [&str; 19] = [
     "STATUS_VERSION",
     "TOOL_VERSION",
     "RESULT",
@@ -51,6 +51,7 @@ const FILE_KEYS: [&str; 18] = [
     "DNS_SKIPPED",
     "UNPARSED",
     "UNKNOWN_SLOTS",
+    "BAD_KEYS",
 ];
 
 /// The live keys `status` adds after the file's, in order.
@@ -426,6 +427,7 @@ fn status_json_is_one_line_with_every_key_and_none_of_the_script_keys() -> TestR
             "floor",
             "keys",
             "dns_skipped",
+            "bad_keys",
             "last_good",
             "age_secs",
             "stale",
@@ -448,6 +450,7 @@ fn status_json_is_one_line_with_every_key_and_none_of_the_script_keys() -> TestR
         ("floor", json!(0)),
         ("keys", json!(2)),
         ("dns_skipped", json!(0)),
+        ("bad_keys", json!(0)),
         ("stale", json!(false)),
         ("stale_since", Value::Null),
         ("stale_reason", Value::Null),
