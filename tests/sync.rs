@@ -581,12 +581,15 @@ fn stale_snapshots_keep_the_last_good_program_and_success_clears_the_staleness()
         .ok_or("not an object")?
         .insert("version".to_owned(), json!(2));
     let regressed = primary_only(41, vec![entry(0x11, &[ip4("203.0.113.10")])]);
+    // 3 epochs below 42, the TTL itself: the deepest regression that is still stale
+    let at_ttl = primary_only(39, vec![entry(0x11, &[ip4("203.0.113.10")])]);
     let cases = [
         (vec![Response::Down], "rpc-unreachable"),
         (vec![fake_rpc::error(-32001)], "rpc-error--32001"),
         (vec![fake_rpc::error(-32601)], "rpc-method-missing"),
         (answers(&version_2), "snapshot-version-2"),
         (answers(&regressed), "epoch-regressed"),
+        (answers(&at_ttl), "epoch-regressed"),
         (vec![Response::Status(500)], "rpc-http-500"),
     ];
     for (n, (responses, reason)) in cases.into_iter().enumerate() {
@@ -1850,5 +1853,44 @@ fn nft_refusing_the_caller_exits_2_with_run_as_root_and_writes_the_error_status(
     assert_eq!(ran.code, Some(2), "{ran:?}");
     assert_eq!(ran.stdout, "");
     assert!(ran.logged("error reason=nft-unavailable "), "{ran:?}");
+    Ok(())
+}
+
+#[test]
+fn a_skipped_entry_strikes_nothing_and_counts_in_status() -> TestResult {
+    let mut bed = Bed::new("bad-key-no-strike")?;
+    let both = program(&[("allow_v4", &["192.0.2.10", "198.51.100.7"])])?;
+    let good = primary_only(
+        42,
+        vec![
+            entry(0x11, &[ip4("192.0.2.10")]),
+            entry(0x22, &[ip4("198.51.100.7")]),
+        ],
+    );
+    let ran = bed.sync_snapshot(&good)?;
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    // the second entry's key stops parsing: three runs skip it and strike nothing
+    let mut bad = entry(0x22, &[ip4("198.51.100.7")]);
+    *bad.get_mut("bls_pubkey").ok_or("no bls_pubkey")? = serde_json::Value::from("0xbad");
+    let skipped = primary_only(42, vec![entry(0x11, &[ip4("192.0.2.10")]), bad]);
+    (0..3).try_for_each(|run| -> TestResult {
+        let ran = bed.sync_snapshot(&skipped)?;
+        assert_eq!(ran.code, Some(0), "{run}: {ran:?}");
+        assert_eq!(bed.status_value("KEYS")?, "2", "{run}");
+        assert_eq!(bed.status_value("BAD_KEYS")?, "1", "{run}");
+        assert_eq!(bed.read("current.nft")?, Some(both.clone()), "{run}");
+        Ok(())
+    })?;
+    // a clean snapshot without the entry strikes it twice and removes it, as before
+    let one = primary_only(42, vec![entry(0x11, &[ip4("192.0.2.10")])]);
+    let ran = bed.sync_snapshot(&one)?;
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert_eq!(bed.status_value("KEYS")?, "2");
+    assert_eq!(bed.status_value("BAD_KEYS")?, "0");
+    let ran = bed.sync_snapshot(&one)?;
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert_eq!(bed.status_value("KEYS")?, "1");
+    let expected = program(&[("allow_v4", &["192.0.2.10"])])?;
+    assert_eq!(bed.read("current.nft")?, Some(expected));
     Ok(())
 }

@@ -2,7 +2,7 @@
 //!
 //! A seed gives one sequence of [`RUNS`] snapshots, written as the node serialises them and changing the way a
 //! committee does: keys join and leave each swarm and change addresses, some are listed `unresolved`, in uppercase hex
-//! or twice, workers come and go and lose their authority, the primary now and then makes a run stale, and the epoch
+//! or twice, a swarm now and then lists one more entry whose key does not parse, workers come and go and lose their authority, the primary now and then makes a run stale, and the epoch
 //! mostly holds, sometimes steps or jumps, and sometimes goes back.
 //! Every snapshot goes through [`snapshot::parse`], as in a sync; a stale one never reaches memory, and every valid one
 //! is folded with [`apply`] into a [`State`] that starts empty.
@@ -16,11 +16,14 @@
 //! - `address_unlisted_for_ttl_epochs_is_gone` (rule 2): an address not listed again is still held after the fold at
 //!   `seen + 2` and gone after the fold at `seen + 3`, or after the first fold past it when the epoch jumps.
 //! - `two_consecutive_authoritative_omissions_remove_a_key` (rule 3): the strike count of a key in a swarm is the number
-//!   of authoritative runs of that swarm that omitted it since its last listing there, and at [`STRIKES`] the memory goes.
-//! - `additions_only_swarm_never_strikes_or_removes` (rule 4): under a swarm the snapshot lacks or holds as
-//!   non-authoritative, a remembered key keeps its strike count and loses addresses only to the TTL.
+//!   of authoritative runs of that swarm without a skipped entry that omitted it since its last listing there, and at
+//!   [`STRIKES`] the memory goes.
+//! - `additions_only_swarm_never_strikes_or_removes` (rule 4): under a swarm the snapshot lacks, holds as
+//!   non-authoritative or holds with an entry skipped for a bad key, a remembered key keeps its strike count and loses
+//!   addresses only to the TTL.
 //! - `epoch_is_monotone_and_a_regressed_snapshot_changes_nothing`: a snapshot below the state's epoch is
-//!   [`MemoryError::EpochRegressed`] and leaves the state byte-identical; any other moves the epoch to its own.
+//!   [`MemoryError::EpochRegressed`], [`Regression::BeyondTtl`] exactly when it is more than [`TTL_EPOCHS`] below, and
+//!   leaves the state byte-identical; any other moves the epoch to its own.
 //! - `reapplying_a_snapshot_only_completes_its_strikes`: a second run of the same snapshot removes exactly the
 //!   memories its first run struck and changes nothing else, and a third run changes nothing at all.
 //! - `allow_ips_is_every_remembered_address`: [`allow_ips`] is the union of every remembered address, each one its
@@ -45,8 +48,8 @@ use serde_json::{Value, json};
 use support::rng::Rng;
 use tn_p2p_allow_sync::addr::canonical_ip;
 use tn_p2p_allow_sync::memory::{
-    ApplyOutcome, MemoryError, STRIKES, State, SwarmMemory, TTL_EPOCHS, allow_ips, apply,
-    load_state, serialize,
+    ApplyOutcome, MemoryError, Regression, STRIKES, State, SwarmMemory, TTL_EPOCHS, allow_ips,
+    apply, load_state, serialize,
 };
 use tn_p2p_allow_sync::snapshot::{self, BlsKey, Entry, Snapshot, SnapshotError};
 
@@ -337,6 +340,22 @@ fn snapshot_json(epoch: u64, swarms: Vec<Value>) -> Value {
     json!({"version": 1, "epoch": epoch, "swarms": swarms})
 }
 
+/// `swarm` with one more entry, after the others, whose `bls_pubkey` is `0xbad`: not a key, so parse skips it.
+fn with_bad_entry(mut swarm: Value, addrs: &[usize]) -> Res<Value> {
+    let mut entry = EntrySpec {
+        addrs: addrs.to_vec(),
+        ..EntrySpec::default()
+    }
+    .json()?;
+    *entry.get_mut("bls_pubkey").ok_or("no bls_pubkey")? = json!("0xbad");
+    swarm
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .ok_or("no entries array")?
+        .push(entry);
+    Ok(swarm)
+}
+
 /// A hand-written snapshot of `epoch`, through [`snapshot::parse`].
 fn snapshot_of(epoch: u64, swarms: &[(&str, Health, Vec<EntrySpec>)]) -> Res<Snapshot> {
     let swarms = swarms
@@ -440,7 +459,7 @@ impl Gen {
         })
     }
 
-    /// The next run's epoch: the same in half the runs, one more in 30%, 2 to 5 more in 12%, and 1 to 3 below the
+    /// The next run's epoch: the same in half the runs, one more in 30%, 2 to 5 more in 12%, and 1 to 5 below the
     /// node's epoch in 8% (clamped at 0), which does not move the node's epoch.
     fn next_epoch(&mut self) -> Res<u64> {
         let step = match self.rng.below(100) {
@@ -448,7 +467,7 @@ impl Gen {
             50..80 => 1,
             80..92 => self.rng.below(4).checked_add(2).ok_or("step overflow")?,
             _ => {
-                let back = self.rng.below(3).saturating_add(1);
+                let back = self.rng.below(5).saturating_add(1);
                 return Ok(self.epoch.saturating_sub(back));
             }
         };
@@ -457,13 +476,16 @@ impl Gen {
     }
 
     /// The next snapshot, described as `e<epoch>` and then, per swarm, `<name>/<health>[<entries>]` with the letters
-    /// of [`Health::code`] and the entries of [`EntrySpec::describe`]; a stale run ends in `=stale:<reason>`.
+    /// of [`Health::code`] and the entries of [`EntrySpec::describe`], then `bad:<addresses>` for an entry whose key does
+    /// not parse; a stale run ends in `=stale:<reason>`.
     fn run(&mut self) -> Res<Run> {
         let epoch = self.next_epoch()?;
         let mut desc = format!("e{epoch}");
         let mut swarms = Vec::new();
         // what parse must call each swarm, or the properties would test something other than they say
         let mut sound = BTreeMap::new();
+        // how many entries parse must skip in each swarm
+        let mut skips = BTreeMap::new();
         for (index, name) in SWARMS.into_iter().enumerate() {
             let members = self.roster.get_mut(index).ok_or("no roster")?;
             for member in members.iter_mut() {
@@ -523,6 +545,10 @@ impl Gen {
             if health == Health::Unavailable && self.rng.chance(1, 2) {
                 entries.clear();
             }
+            // one more entry whose key does not parse; only beside a good one, or parse refuses the swarm
+            let bad = (!entries.is_empty() && self.rng.chance(1, 5))
+                .then(|| draw_addrs(&mut self.rng))
+                .transpose()?;
             write!(desc, " {name}/{}[", health.code())?;
             for (n, entry) in entries.iter().enumerate() {
                 if n > 0 {
@@ -530,9 +556,15 @@ impl Gen {
                 }
                 entry.describe(&mut desc)?;
             }
+            bad.iter().try_for_each(|addrs| {
+                desc.push_str(" bad:");
+                join_indices(&mut desc, addrs)
+            })?;
             desc.push(']');
-            swarms.push(swarm_json(name, health, epoch, &entries)?);
+            let swarm = swarm_json(name, health, epoch, &entries)?;
+            swarms.push(bad.as_deref().into_iter().try_fold(swarm, with_bad_entry)?);
             sound.insert(name, authoritative);
+            skips.insert(name, u64::from(bad.is_some()));
         }
         let parsed = snapshot::parse(snapshot_json(epoch, swarms));
         let primary_sound = sound.get("primary").copied().unwrap_or(false);
@@ -544,7 +576,11 @@ impl Gen {
                     && sound.iter().all(|(name, authoritative)| {
                         snap.swarms.get(*name).map(|swarm| swarm.authoritative)
                             == Some(*authoritative)
-                    });
+                    })
+                    && skips.iter().all(|(name, skipped)| {
+                        snap.swarms.get(*name).map(|swarm| swarm.skipped) == Some(*skipped)
+                    })
+                    && snap.warnings.bad_keys == skips.values().sum::<u64>();
                 if !agrees {
                     return Err(format!(
                         "seed {}: {desc}: parse disagrees with the generator: {snap:?}",
@@ -718,14 +754,15 @@ fn listing<'a>(snap: &'a Snapshot, key: &BlsKey, swarm: &str) -> Option<&'a Entr
     snap.swarms.get(swarm)?.entries.get(key)
 }
 
-/// Whether the snapshot holds `swarm` as authoritative, the only case in which its omissions strike.
+/// Whether the snapshot holds `swarm` as authoritative and the swarm skipped no entry, the only case in which its
+/// omissions strike.
 fn authoritative(snap: &Snapshot, swarm: &str) -> bool {
     snap.swarms
         .get(swarm)
-        .is_some_and(|held| held.authoritative)
+        .is_some_and(|held| held.authoritative && held.skipped == 0)
 }
 
-/// Whether the snapshot strikes `key` in `swarm`: the swarm is authoritative and does not list it.
+/// Whether the snapshot strikes `key` in `swarm`: the swarm is authoritative, skipped no entry, and does not list it.
 fn strikes(snap: &Snapshot, key: &BlsKey, swarm: &str) -> bool {
     authoritative(snap, swarm) && listing(snap, key, swarm).is_none()
 }
@@ -931,9 +968,9 @@ fn address_unlisted_for_ttl_epochs_is_gone() -> TestResult {
 
 /// Rule 3, "a key that an authoritative swarm no longer lists gets an absent strike for that swarm, and once it has
 /// `STRIKES` strikes its memory for that swarm is removed": the test keeps its own count, per key and swarm, of the
-/// authoritative runs of that swarm that omitted the key since its last listing there. A listing in that swarm,
-/// authoritative or not, resets it to 0; a run without the swarm, a non-authoritative run of it and a stale run leave
-/// it alone. A remembered key's `absent` is always that count, and when the count reaches 2 the memory is gone.
+/// authoritative runs of that swarm without a skipped entry that omitted the key since its last listing there. A
+/// listing in that swarm, authoritative or not, resets it to 0; a run without the swarm, a non-authoritative run of
+/// it, a run of it that skipped an entry and a stale run leave it alone. A remembered key's `absent` is always that count, and when the count reaches 2 the memory is gone.
 #[test]
 fn two_consecutive_authoritative_omissions_remove_a_key() -> TestResult {
     let tally = check_all(|sequence, tally| {
@@ -1010,7 +1047,8 @@ fn two_consecutive_authoritative_omissions_remove_a_key() -> TestResult {
     Ok(())
 }
 
-/// Rule 4, "a swarm the snapshot does not hold, or holds as non-authoritative, is additions-only": for every memory
+/// Rule 4, "a swarm the snapshot does not hold, holds as non-authoritative, or holds with a skipped entry is
+/// additions-only": for every memory
 /// under such a swarm, the fold keeps exactly the addresses with `E - seen < 3` plus those listed now (at `seen = E`),
 /// leaves `absent` as it was (0 when listed), and removes the memory only when the TTL has emptied it.
 #[test]
@@ -1023,7 +1061,7 @@ fn additions_only_swarm_never_strikes_or_removes() -> TestResult {
             let epoch = fold.epoch();
             for (key, swarm, before) in memories(fold.before) {
                 let held = fold.snap.swarms.get(swarm.as_str());
-                if held.is_some_and(|held| held.authoritative) {
+                if held.is_some_and(|held| held.authoritative && held.skipped == 0) {
                     continue;
                 }
                 let entry = listing(fold.snap, key, swarm);
@@ -1060,11 +1098,13 @@ fn additions_only_swarm_never_strikes_or_removes() -> TestResult {
                     fold.fail(format_args!("{}: absent count", at()))
                 );
                 if entry.is_none() {
-                    tally.bump(if held.is_none() {
-                        "omitted by an absent swarm, kept"
-                    } else {
-                        "omitted by a non-authoritative swarm, kept"
-                    });
+                    tally.bump(held.map_or("omitted by an absent swarm, kept", |held| {
+                        if held.authoritative {
+                            "omitted by a swarm that skipped an entry, kept"
+                        } else {
+                            "omitted by a non-authoritative swarm, kept"
+                        }
+                    }));
                     if before.absent > 0 {
                         tally.bump("a pending strike left alone");
                     }
@@ -1077,12 +1117,14 @@ fn additions_only_swarm_never_strikes_or_removes() -> TestResult {
         "emptied by the TTL alone",
         "omitted by an absent swarm, kept",
         "omitted by a non-authoritative swarm, kept",
+        "omitted by a swarm that skipped an entry, kept",
         "a pending strike left alone",
     ]);
     Ok(())
 }
 
-/// `state.epoch` is monotone: a snapshot below it is `EpochRegressed` and the state stays byte-identical; any other
+/// `state.epoch` is monotone: a snapshot below it is `EpochRegressed`, `BeyondTtl` exactly when it is more than
+/// `TTL_EPOCHS` below, and the state stays byte-identical; any other
 /// snapshot, equal epochs included, is applied and the state's epoch becomes its epoch.
 #[test]
 fn epoch_is_monotone_and_a_regressed_snapshot_changes_nothing() -> TestResult {
@@ -1108,11 +1150,19 @@ fn epoch_is_monotone_and_a_regressed_snapshot_changes_nothing() -> TestResult {
                         "a later epoch"
                     });
                 }
-                Err(MemoryError::EpochRegressed) => {
+                Err(MemoryError::EpochRegressed(regression)) => {
                     assert!(
                         epoch < applied,
                         "{}",
                         fold.fail(format_args!("epoch {epoch} refused over {applied}"))
+                    );
+                    assert_eq!(
+                        regression == Regression::BeyondTtl,
+                        applied.saturating_sub(epoch) > TTL_EPOCHS,
+                        "{}",
+                        fold.fail(format_args!(
+                            "epoch {epoch} below {applied} is {regression:?}"
+                        ))
                     );
                     assert_eq!(
                         serialize(fold.after),
@@ -1126,16 +1176,24 @@ fn epoch_is_monotone_and_a_regressed_snapshot_changes_nothing() -> TestResult {
                         "{}",
                         fold.fail("a regressed snapshot changed the state")
                     );
-                    tally.bump("a regressed epoch");
+                    tally.bump(match regression {
+                        Regression::WithinTtl => "a regression within the TTL",
+                        Regression::BeyondTtl => "a regression beyond the TTL",
+                    });
                 }
-                Err(error) => {
+                Err(error @ MemoryError::StateInvalid) => {
                     return Err(fold.fail(format_args!("apply failed: {error}")).into());
                 }
             }
             Ok(())
         })
     })?;
-    tally.require(&["the same epoch", "a later epoch", "a regressed epoch"]);
+    tally.require(&[
+        "the same epoch",
+        "a later epoch",
+        "a regression within the TTL",
+        "a regression beyond the TTL",
+    ]);
     Ok(())
 }
 

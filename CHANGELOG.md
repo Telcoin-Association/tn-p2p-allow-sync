@@ -7,9 +7,11 @@ Generated from commit messages by git-cliff when a release is cut (`make release
 The commits on `main` since the newest release below; `make release-prep` writes them into the next release's section.
 
 <!-- ANCHOR: releases -->
-## [v0.1.3] - 2026-11-30
-<!-- release-base: 13024398873c4ccae5a413ead80b1caeba21d91e -->
+## [v0.1.3] - 2026-12-01
+<!-- release-base: f33d9a2fd394b35b6eb31a84d1ee8946af8d1f7b -->
 ### Bug fixes
+- **memory**: Keep the keys a swarm with a bad key omits ([#21](https://github.com/Telcoin-Association/tn-p2p-allow-sync/pull/21))
+- **sync**: Fail a far-regressed epoch instead of keeping it stale ([#20](https://github.com/Telcoin-Association/tn-p2p-allow-sync/pull/20))
 - **sync**: Mark every early exit and bound the nft child ([#15](https://github.com/Telcoin-Association/tn-p2p-allow-sync/pull/15))
 - **sync**: Validate only the snapshot fields the decision reads ([#14](https://github.com/Telcoin-Association/tn-p2p-allow-sync/pull/14))
 ### Build, CI and chores
