@@ -662,7 +662,7 @@ fn a_stale_run_changes_only_the_status_keys_the_contract_names() -> TestResult {
 
     let mut bed = Bed::new("status-diff")?;
     bed.good()?;
-    assert_eq!(bed.status_lines()?.len(), 18);
+    assert_eq!(bed.status_lines()?.len(), 19);
     // values an older build and an earlier run left, so the stale run visibly rewrites them
     bed.edit_status("TOOL_VERSION", "0.0.1")?;
     bed.edit_status("LAST_RUN", "1000")?;
