@@ -47,9 +47,12 @@
 # server needs none configured. run passes every RELEASE_* and TN_P2P_ALLOW_* variable of its
 # environment on to the server; RELEASE_REMOTE_SSH, a stand-in for ssh, is for dry runs alone
 # (RELEASE_DRY_RUN=1), and RELEASE_REMOTE_PATH names directories step puts first on the
-# server's PATH, since a command run over ssh reads no .bashrc. Everything this script prints
-# itself goes to stderr: stdout carries
-# only the socket path of setup and socket, and the step's own output.
+# server's PATH, since a command run over ssh reads no .bashrc. For build, run passes the
+# session's output through etc/release-sums.sh keep, which writes the hex of the
+# `SHA256SUMS sha256:` line the step prints last to target/release-artifacts/<TAG>.sums-sha256
+# in this checkout (ARTIFACT_ROOT of release.conf), where make release-sign reads it; the
+# ==> done line names the file. Everything this script prints itself goes to stderr: stdout
+# carries only the socket path of setup and socket, and the step's own output.
 # run executes on the laptop, which may be a Mac whose bash is 3.2: like release.sh, this
 # script stays bash 3.2 portable (no mapfile, coproc, associative arrays or ${x,,}, and the
 # pattern of [[ =~ ]] always in a variable).
@@ -60,6 +63,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 KEYS_DIR=$ROOT/release/keys
+SUMS=$ROOT/etc/release-sums.sh
 STEPS='prep|tag|build|sign|verify|publish'
 
 die() {
@@ -361,7 +365,7 @@ end_hold() {
 }
 
 cmd_run() {
-    local remote=$1 step=$2 tag=${3:-} signing=0 name value rc=0
+    local remote=$1 step=$2 tag=${3:-} signing=0 name value rc=0 sums_file
     if [ "$step" = tag ] || [ "$step" = sign ]; then signing=1; fi
 
     HOST=${remote%%:*}
@@ -436,11 +440,23 @@ cmd_run() {
         end_hold
     else
         info "==> 1/2 $HOST: connecting"
-        "$SSH" -t -o ControlPath=none "$HOST" "${PRELUDE}${VARS}./etc/release-remote.sh step $step $tag 2/2" || rc=$?
+        case "$step" in
+            # the session's output passes through keep, which writes the hex of the SHA256SUMS
+            # sha256 line the step prints last to the file make release-sign reads here
+            build) "$SUMS" keep "$tag" "$SSH" -t -o ControlPath=none "$HOST" "${PRELUDE}${VARS}./etc/release-remote.sh step $step $tag 2/2" || rc=$? ;;
+            *) "$SSH" -t -o ControlPath=none "$HOST" "${PRELUDE}${VARS}./etc/release-remote.sh step $step $tag 2/2" || rc=$? ;;
+        esac
     fi
 
     case "$rc" in
-        0) info "==> done: release-$step $tag on $HOST finished" ;;
+        0)
+            # keep removes an old file first, so one here is this run's
+            if [ "$step" = build ] && sums_file=$("$SUMS" path "$tag") && [ -f "$sums_file" ]; then
+                info "==> done: release-build $tag on $HOST finished; make release-sign TAG=$tag reads the SHA256SUMS sha256 from ${sums_file#"$ROOT/"}"
+            else
+                info "==> done: release-$step $tag on $HOST finished"
+            fi
+            ;;
         255)
             if [ "$signing" = 1 ]; then
                 die 255 "ssh to $HOST failed (exit 255); if it reported \"remote port forwarding failed\", a live session holds $RSOCK on $HOST or sshd forbids streamlocal forwards"
