@@ -651,7 +651,7 @@ while [ $# -gt 0 ]; do
         --event) event=$2; shift 2 ;;
         --branch) branch=$2; shift 2 ;;
         --json) fields=$2; shift 2 ;;
-        --repo | --limit) shift 2 ;;
+        --repo | --limit | --ref | -f) shift 2 ;;
         --paginate) shift ;;
         *) arg=$1; shift ;;
     esac
@@ -662,7 +662,19 @@ case $cmd in
             jq --arg c "$commit" --arg e "$event" --arg b "$branch" --arg f "$fields" '[.[]
                 | select(($c == "" or .headSha == $c) and ($e == "" or .event == $e) and ($b == "" or .headBranch == $b))
                 | with_entries(select(.key as $k | $f | split(",") | any(. == $k)))]' |
-            jq -r "$jqx" ;;
+            jq -r "$jqx"
+        # the next list answers from runs-WORKFLOW.json.next once it exists (wf_runs_next)
+        if [ -f "$GH_FIXTURE/runs-$wf.json.next" ]; then mv "$GH_FIXTURE/runs-$wf.json.next" "$GH_FIXTURE/runs-$wf.json"; fi ;;
+    "run watch") exit 0 ;;
+    "run view")
+        jq --arg id "$arg" '.[] | select((.databaseId | tostring) == $id)' "$GH_FIXTURE"/runs-*.json | jq -r "$jqx" ;;
+    "workflow run")
+        # a dispatch adds a completed run on main, newest first, with an id past the fixture's
+        # and a createdAt after any clock
+        f=$GH_FIXTURE/runs-$arg.json
+        if [ ! -f "$f" ]; then echo '[]' >"$f"; fi
+        jq '[{"databaseId": (400 + length), "status": "completed", "conclusion": "success", "headBranch": "main", "event": "workflow_dispatch", "createdAt": "9999-01-01T00:00:00Z", "url": "https://github.com/Telcoin-Association/tn-p2p-allow-sync/actions/runs/\(400 + length)"}] + .' "$f" >"$f.tmp" &&
+            mv "$f.tmp" "$f" ;;
     "run download")
         if [ ! -d "$GH_FIXTURE/artifact-$arg-$name" ]; then echo "no valid artifacts found to download" >&2; exit 1; fi
         cp "$GH_FIXTURE/artifact-$arg-$name"/* "$dest/" ;;
@@ -691,15 +703,15 @@ gated() {
     : >"$GHFX/gh.log"
     # shellcheck disable=SC2016 # the inner shell expands them
     step "$clone" env PATH="$FX/gate-bin:$PATH" GH_FIXTURE="$GHFX" bash -c \
-        '. ./release/release.sh && load_conf && parse_tag "$1" && COMMIT=$2 REPO=$DEFAULT_REPO WORK=$3 REL_DRAFT=$4 && shift 4 && "$@"' \
+        '. ./release/release.sh && load_conf && parse_tag "$1" && COMMIT=$2 REPO=$DEFAULT_REPO WORK=$3 REL_DRAFT=$4 TN_WAIT_GRACE=1 TN_WAIT_POLL=1 && shift 4 && "$@"' \
         _ "$tag" "$r1" "$FX/gate-work" "$draft" "$@"
 }
 
-# wf_runs WORKFLOW ID=EVENT=BRANCH=STATE...: runs-WORKFLOW.json, the runs of WORKFLOW on the
-# release commit, newest first as gh lists them; STATE is the conclusion of a completed run, or
+# wf_runs_to FILE ID=EVENT=BRANCH=STATE...: FILE, the runs of a workflow on the release
+# commit, newest first as gh lists them; STATE is the conclusion of a completed run, or
 # in_progress for a run that has not finished
-wf_runs() {
-    local wf=$1 r id event branch state concl sep=
+wf_runs_to() {
+    local file=$1 r id event branch state concl sep=
     shift
     {
         printf '['
@@ -712,12 +724,27 @@ wf_runs() {
             concl="\"${r#*=}\""
             state=completed
             if [ "$concl" = '"in_progress"' ]; then state=in_progress concl=null; fi
-            printf '%s{"databaseId": %s, "status": "%s", "conclusion": %s, "headSha": "%s", "headBranch": "%s", "event": "%s"}' \
-                "$sep" "$id" "$state" "$concl" "$r1" "$branch" "$event"
+            printf '%s{"databaseId": %s, "status": "%s", "conclusion": %s, "headSha": "%s", "headBranch": "%s", "event": "%s", "createdAt": "2000-01-01T00:00:00Z", "url": "https://github.com/Telcoin-Association/tn-p2p-allow-sync/actions/runs/%s"}' \
+                "$sep" "$id" "$state" "$concl" "$r1" "$branch" "$event" "$id"
             sep=', '
         done
         printf ']\n'
-    } >"$GHFX/runs-$wf.json"
+    } >"$file"
+}
+
+# wf_runs WORKFLOW RUNS...: runs-WORKFLOW.json, what gh run list answers for WORKFLOW
+wf_runs() {
+    local wf=$1
+    shift
+    wf_runs_to "$GHFX/runs-$wf.json" "$@"
+}
+
+# wf_runs_next WORKFLOW RUNS...: what the lists after the next one answer, for a run that
+# appears or finishes while a step waits
+wf_runs_next() {
+    local wf=$1
+    shift
+    wf_runs_to "$GHFX/runs-$wf.json.next" "$@"
 }
 
 # run_jobs RUN NAME=CONCLUSION...: jobs-RUN.json, the jobs of the run RUN, all completed
@@ -735,7 +762,7 @@ run_jobs() {
 }
 
 # no_runs: no workflow has a run, and no run has jobs
-no_runs() { rm -f "$GHFX"/runs-*.json "$GHFX"/jobs-*.json; }
+no_runs() { rm -f "$GHFX"/runs-*.json "$GHFX"/runs-*.json.next "$GHFX"/jobs-*.json; }
 
 # the required checks on the tag's commit (hook_check_tag_extra, as check-tag runs it): the
 # ten names of TN_REQUIRED_CHECKS, the jobs of ci.yaml and nft-real.yaml, each successful in
@@ -837,7 +864,10 @@ check "it lists no workflow run" test -z "$(awk '$1 == "run"' "$GHFX/gh.log")"
 rm "$GHFX/release.json"
 
 # the CI rebuild: the draft's program against the artifact of the release workflow's run on
-# the push of the tag (hook_check_release_files, as sign, verify and publish run it)
+# the push of the tag (hook_check_release_files, as sign, verify and publish run it). These
+# cases keep the stop with exit 2 for a missing or unfinished run, what CI and scripts get
+# with TN_P2P_ALLOW_WAIT=0; the wait is tested after them
+export TN_P2P_ALLOW_WAIT=0
 wf_runs release.yaml "302=push=$tag=success" 301=push=v0.0.1=failure
 mkdir -p "$GHFX/artifact-302-rebuild-$tag"
 printf '%s  tn-p2p-allow-sync\n' "$packed" >"$GHFX/artifact-302-rebuild-$tag/program.sha256"
@@ -892,6 +922,46 @@ gated true hook_check_release_files "$gate_rel"
 expect_rc 2 "sign stops while the push of $tag has no run of the release workflow"
 expect_err "wait for the CI rebuild of $tag, then run this step again" "it says to wait for the CI rebuild"
 
+wf_runs release.yaml "302=push=$tag=in_progress"
+gated true hook_check_release_files "$gate_rel"
+expect_rc 2 "sign stops while the run of the release workflow for $tag has not finished, with TN_P2P_ALLOW_WAIT=0"
+expect_err "run 302 of release.yaml for $tag is in_progress: wait for the CI rebuild of $tag to finish" "it names the run and its state"
+unset TN_P2P_ALLOW_WAIT
+
+# the wait, with the grace and the poll cut to a second by gated: a run that appears on the
+# second list, a run that finishes under the watch, a run that never appears, a bad switch
+printf '%s  tn-p2p-allow-sync\n' "$packed" >"$GHFX/artifact-302-rebuild-$tag/program.sha256"
+artifacts "rebuild-$tag=false"
+wf_runs release.yaml 301=push=v0.0.1=failure
+wf_runs_next release.yaml "302=push=$tag=success" 301=push=v0.0.1=failure
+gated true hook_check_release_files "$gate_rel"
+expect_rc 0 "sign waits for the run of the release workflow for $tag to appear"
+expect_err "GitHub has no run of release.yaml for the push of $tag yet: polling every 1s" "it says it is polling"
+expect_err "the CI rebuild of $tag from $r1 (run 302 of release.yaml) gave the same tn-p2p-allow-sync" \
+    "it compares with the run that appeared"
+check "it listed the runs twice" \
+    test "$(awk '$1 == "run" && $2 == "list" { n++ } END { print n + 0 }' "$GHFX/gh.log")" = 2
+
+wf_runs release.yaml "302=push=$tag=in_progress"
+wf_runs_next release.yaml "302=push=$tag=success"
+gated true hook_check_release_files "$gate_rel"
+expect_rc 0 "sign watches a run of the release workflow for $tag that has not finished"
+expect_err "run 302 of release.yaml for $tag is in_progress: watching it" "it says it is watching the run"
+check "it watches that run" \
+    test "$(awk '$0 == "run watch 302 --repo Telcoin-Association/tn-p2p-allow-sync --exit-status" { n++ } END { print n + 0 }' "$GHFX/gh.log")" = 1
+
+wf_runs release.yaml 301=push=v0.0.1=failure
+gated true hook_check_release_files "$gate_rel"
+expect_rc 2 "sign stops when no run of the release workflow for $tag appears within the grace"
+expect_err "GitHub has no run of release.yaml for the push of $tag at $r1 within 1s: wait for the CI rebuild of $tag, then run this step again" \
+    "it names the grace"
+
+export TN_P2P_ALLOW_WAIT=bogus
+gated true hook_check_release_files "$gate_rel"
+expect_rc 2 "sign refuses a TN_P2P_ALLOW_WAIT that is neither 0 nor 1"
+expect_err "TN_P2P_ALLOW_WAIT must be 0 or 1" "it names the variable"
+unset TN_P2P_ALLOW_WAIT
+
 gated false hook_check_release_files "$gate_rel"
 expect_rc 0 "verify of a published release does not look for the CI rebuild"
 expect_err "release $tag is published: not comparing tn-p2p-allow-sync with the CI rebuild of $tag again" \
@@ -921,6 +991,65 @@ step "$FX/ci" ./etc/ci-rebuild.sh "$tag" "$FX/ci-out2"
 expect_rc 1 "etc/ci-rebuild.sh refuses a local $tag that differs from origin's"
 expect_err "a local tag differs from the one on origin" "it says the local tag differs"
 check "it writes no program.sha256 then" test ! -e "$FX/ci-out2/program.sha256"
+
+# etc/release-watch.sh as make release-publish runs it after publish, in the same checkout,
+# with the grace and the poll cut to a second as the build stub was added. The fixture gh
+# answers the lists, the watch, the view and the dispatch, which adds a workflow_dispatch run
+printf 'TN_WAIT_GRACE=1\nTN_WAIT_POLL=1\n' >>"$FX/ci/release.conf"
+# release_watch VAR=VALUE...: etc/release-watch.sh of $tag with the fixture gh and VAR set
+release_watch() {
+    : >"$GHFX/gh.log"
+    step "$FX/ci" env PATH="$FX/gate-bin:$PATH" GH_FIXTURE="$GHFX" "$@" bash etc/release-watch.sh "$tag"
+}
+release_watch RELEASE_DRY_RUN=1
+expect_rc 0 "release-watch does nothing in a dry run"
+expect_err "dry run: not watching verify-release of $tag" "it says so"
+check "it runs no gh then" test ! -s "$GHFX/gh.log"
+
+release_watch TN_P2P_ALLOW_WAIT=0
+expect_rc 0 "release-watch prints the steps for doing it by hand with TN_P2P_ALLOW_WAIT=0"
+expect_err "gh workflow run release.yaml --repo Telcoin-Association/tn-p2p-allow-sync --ref main -f tag=$tag -f mode=verify" \
+    "it prints the dispatch"
+check "it runs no gh then" test ! -s "$GHFX/gh.log"
+
+no_runs
+wf_runs release.yaml "501=release=$tag=success" "302=push=$tag=success"
+release_watch
+expect_rc 0 "release-watch finds the green verify-release run of $tag"
+expect_out "verify-release of $tag is green: https://github.com/Telcoin-Association/tn-p2p-allow-sync/actions/runs/501" \
+    "it ends with the run's URL"
+check "it lists the runs of the release event" \
+    test "$(awk '$1 == "run" && $2 == "list" && /--event release / { n++ } END { print n + 0 }' "$GHFX/gh.log")" = 1
+
+no_runs
+wf_runs release.yaml "302=push=$tag=success"
+release_watch
+expect_rc 0 "release-watch dispatches verify when the publish started no run"
+expect_err "no verify-release run for $tag within 1s (a publish made with a token starts none): dispatching verify" \
+    "it says why it dispatches"
+check "it dispatches verify on main" \
+    test "$(awk '$0 == "workflow run release.yaml --repo Telcoin-Association/tn-p2p-allow-sync --ref main -f tag='"$tag"' -f mode=verify" { n++ } END { print n + 0 }' "$GHFX/gh.log")" = 1
+expect_out "verify-release of $tag is green: https://github.com/Telcoin-Association/tn-p2p-allow-sync/actions/runs/401" \
+    "it ends with the dispatched run's URL"
+
+wf_runs release.yaml "501=release=$tag=in_progress"
+wf_runs_next release.yaml "501=release=$tag=success"
+release_watch
+expect_rc 0 "release-watch watches a verify-release run that has not finished"
+expect_err "verify-release run 501 of $tag is in_progress: watching it" "it says it is watching"
+check "it watches the run, then reads its state again" \
+    test "$(awk '$0 == "run watch 501 --repo Telcoin-Association/tn-p2p-allow-sync --exit-status" { w = NR }
+        $1 == "run" && $2 == "view" && $3 == "501" { v = NR } END { print (w && v && w < v) }' "$GHFX/gh.log")" = 1
+
+wf_runs release.yaml "501=release=$tag=failure"
+release_watch
+expect_rc 1 "release-watch fails on a red verify-release run"
+expect_err "verify-release of $tag concluded failure: https://github.com/Telcoin-Association/tn-p2p-allow-sync/actions/runs/501" \
+    "it names the run"
+expect_err "do not pin the release" "it prints the steps for a red run"
+
+step "$FX/ci" bash etc/release-watch.sh
+expect_rc 2 "release-watch without a tag is a usage error"
 
 # ---------------------------------------------------------------------------------------------
 # Nothing left the machine.

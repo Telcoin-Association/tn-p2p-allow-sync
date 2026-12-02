@@ -50,9 +50,10 @@ on:
   # `published` also fires when a draft is published as a prerelease, which every rc
   # release is; `prereleased` does not fire for those. The maintainer publishes with
   # their own gh login, so the event fires. A publish made with a GITHUB_TOKEN starts no
-  # workflow, so a release published from another workflow is never checked here; the
-  # maintainer guide says to confirm a verify-release run exists after every publish and
-  # to dispatch `verify` if none does.
+  # workflow, so a release published from another workflow is never checked here; make
+  # release-publish (etc/release-watch.sh) waits for a verify-release run after every
+  # publish and dispatches `verify` when none appears, and with TN_P2P_ALLOW_WAIT=0 the
+  # maintainer guide says to check and dispatch by hand.
   release:
     types: [published]
   # Runs only once this file is on the default branch. `validate` repeats the tag

@@ -67,9 +67,10 @@ A `-remote` target, run on the laptop, runs the same step on the build server ov
 | `make release-notes TAG=vX.Y.Z` | `notes` | CI, build server | renders the release body |
 | `make release-draft TAG=vX.Y.Z` | `draft` | CI only | creates the draft release |
 | `make release-build TAG=vX.Y.Z` | `build` | build server, Linux x86_64 | builds the tarball, writes `SHA256SUMS`, uploads both to the draft and prints `SHA256SUMS sha256: <hex>` |
-| `make release-sign TAG=vX.Y.Z` | `sign` | laptop | re-checks the draft's files, compares its program with the CI rebuild of the tag and the `SHA256SUMS` hash with the one `build` printed, and appends your signature to `SHA256SUMS.asc`; it rebuilds the binary only with `TN_P2P_ALLOW_REBUILD=1`, since an amd64 build under emulation on a Mac is slow |
+| `make release-sign TAG=vX.Y.Z` | `sign` | laptop | re-checks the draft's files, compares its program with the CI rebuild of the tag, waiting for that run when it has not started or finished (`TN_P2P_ALLOW_WAIT=0` stops instead), and the `SHA256SUMS` hash with the one `build` printed, and appends your signature to `SHA256SUMS.asc`; it rebuilds the binary only with `TN_P2P_ALLOW_REBUILD=1`, since an amd64 build under emulation on a Mac is slow |
 | `make release-verify TAG=vX.Y.Z` | `verify` | build server, CI, operators | re-checks the tag, the assets, the signatures and the `--version` lines, on a draft the CI rebuild's sha256 too, and rebuilds the binary from the tag, since the target sets `TN_P2P_ALLOW_REBUILD=1` unless you pass `TN_P2P_ALLOW_REBUILD=0` |
-| `make release-publish TAG=vX.Y.Z` | `publish` | laptop | verifies, then publishes the draft after you confirm |
+| `make release-publish TAG=vX.Y.Z` | `publish` | laptop | verifies, then publishes the draft after you confirm, then runs `release-watch` |
+| `make release-watch TAG=vX.Y.Z` | | laptop | waits for the `verify-release` run of the published release, dispatching `verify` when a publish made with a token started none, and ends with the run's URL and conclusion; `release-publish` runs it after `publish` |
 | `make release-<step>-remote TAG=vX.Y.Z REMOTE=host[:dir]` | `prep`, `tag`, `build`, `sign`, `verify` or `publish` | laptop | runs `make release-<step>` over ssh in the build server's checkout, which must be clean and at `origin/main`'s tip; for `tag` and `sign` it forwards the laptop's gpg-agent, so gpg on the server signs through it while the YubiKey stays in the laptop; run `sign` and `publish` with the plain targets instead ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)) |
 | `make release-setup-remote REMOTE=host[:dir]` | | laptop | creates the build server's GnuPG home for the forwarded agent, imports the keys of `release/keys` into it and shows it; `release-tag-remote` and `release-sign-remote` do this first, so run it alone to check a server |
 
@@ -81,8 +82,8 @@ The Makefile also has `make ci`, which runs `fmt`, `clippy`, `test`, `deny` and 
 2. Once the push of that merge to `main` has finished its required checks, all green ([The required checks](#the-required-checks)), `make release-tag TAG=vX.Y.Z` on the laptop, or with the `-remote` target, one touch of the YubiKey.
 3. The tag push runs `.github/workflows/release.yaml`: `validate-tag` runs `check-tag` and `notes`, `draft-release` runs `draft`, the only job with `contents: write`, and `rebuild` builds the tag on a GitHub runner and uploads its program's sha256 as the artifact `rebuild-vX.Y.Z`.
 4. `make release-build TAG=vX.Y.Z` on the build server; note the `SHA256SUMS sha256:` line it prints last.
-5. Once `rebuild` has finished, `make release-sign TAG=vX.Y.Z` on the laptop of each signer, with that hash at the prompt or in `RELEASE_SUMS_SHA256`, one touch each; it refuses a draft whose program differs from the CI rebuild.
-6. `make release-verify TAG=vX.Y.Z` on the build server, then `make release-publish TAG=vX.Y.Z` on the laptop.
+5. `make release-sign TAG=vX.Y.Z` on the laptop of each signer, with that hash at the prompt or in `RELEASE_SUMS_SHA256`, one touch each; it waits for `rebuild` when that run has not started or finished, and refuses a draft whose program differs from the CI rebuild.
+6. `make release-verify TAG=vX.Y.Z` on the build server, then `make release-publish TAG=vX.Y.Z` on the laptop, which ends with the URL and conclusion of the `verify-release` run.
 7. The workflow's `verify-release` job runs `verify` on the published release, with `TN_P2P_ALLOW_REBUILD=1` and a read-only token, as a detective check; [After publish](#after-publish) says what to do with its result.
 
 Every step a maintainer runs can also be run from the laptop with the `-remote` targets, which run it on the build server over ssh ([Running from the laptop](#running-from-the-laptop)).
@@ -123,7 +124,9 @@ The release workflow's `rebuild` job adds that check: on the push of the tag it 
 It shows the program's sha256 in its step summary and uploads it as `program.sha256`, the one line `<sha256>  tn-p2p-allow-sync`, in the artifact `rebuild-vX.Y.Z`.
 While the release is a draft, `sign`, `verify` and `publish` take the newest run of `release.yaml` for the push of the tag at its commit, download that artifact and compare the draft's program with it:
 
-- `GitHub has no run of release.yaml for the push of vX.Y.Z ...`, or `run <id> of release.yaml for vX.Y.Z is in_progress ...`, or `queued` (exit 2): the job has not finished yet; wait for it (`gh run watch <id>`) and run the step again.
+- `GitHub has no run of release.yaml for the push of vX.Y.Z yet: polling every 10s`, or `run <id> of release.yaml for vX.Y.Z is in_progress: watching it`, or `queued`: the job has not finished yet.
+  The step polls for the run every `TN_WAIT_POLL` seconds (10) for `TN_WAIT_GRACE` seconds (120), both in `release.conf`, watches a queued or running one (`gh run watch <id>`) and goes on once it has finished.
+  With `TN_P2P_ALLOW_WAIT=0`, for CI and scripts, the step stops with exit 2 in both cases instead (`... wait for the CI rebuild of vX.Y.Z, then run this step again`), as it does when no run appeared within the grace (`... within 120s ...`); a run still unfinished after three watches stops it with exit 3.
 - `run <id> of release.yaml for vX.Y.Z concluded failure ...` (exit 1): there is no rebuild to compare with.
   Read the run's log, fix the cause, which is usually a failed download, re-run the run's failed jobs (`gh run rerun <id> --failed`), and run the step again.
 - `the artifact rebuild-vX.Y.Z of run <id> of release.yaml has expired ...`, or `run <id> of release.yaml for vX.Y.Z has no artifact rebuild-vX.Y.Z ...` (exit 1): the run succeeded, but its artifact is past the repository's artifact retention or was deleted, so there is nothing to compare with.
@@ -141,13 +144,13 @@ While the release is a draft, `sign`, `verify` and `publish` take the newest run
 A failure there comes after the release is public, so it is an alarm, not a gate ([ACTIONS.md](../.github/ACTIONS.md#the-post-publish-check-is-detective-only)).
 Operators get a release only once `tn-node-deployment` pins it, so the pin waits for a green `verify-release`:
 
-1. Find the run: `gh run list --workflow release.yaml --event release` lists one for each published release, with its tag as the branch.
-   A publish made with a `GITHUB_TOKEN` starts no workflow, so when the tag has no run, start one with `gh workflow run release.yaml --ref main -f tag=vX.Y.Z -f mode=verify` and find it with `--event workflow_dispatch` instead.
-2. Wait for it to finish (`gh run watch <run-id>`).
-   A run that failed on a download, exit 3 in its log, can be re-run with `gh run rerun <run-id>`; any other failure makes the release red, as below.
-3. Once it is green, open the `tn-node-deployment` pull request whose `chore` commit moves `TN_P2P_ALLOW_VERSION` in `lib/common.sh` to the tag and `TN_P2P_ALLOW_TARBALL_SHA256` to the hash on the tarball's line of the signed `SHA256SUMS`, checked as [Verify a release by hand](installing.md#verify-a-release-by-hand) shows, and link the green run in it.
+1. `make release-publish` waits for the run: `gh run list --workflow release.yaml --event release` lists one for each published release, with its tag as the branch.
+   A publish made with a `GITHUB_TOKEN` starts no workflow, so when the tag has no run within `TN_WAIT_GRACE` seconds it starts one with `gh workflow run release.yaml --ref main -f tag=vX.Y.Z -f mode=verify` and finds it with `--event workflow_dispatch` instead; then it watches the run (`gh run watch <run-id>`) and ends with its URL and conclusion.
+   `make release-watch TAG=vX.Y.Z` does the same alone, after a publish made by hand or to look again; with `TN_P2P_ALLOW_WAIT=0` both print these commands for running by hand instead.
+   A run that failed on a download, exit 3 in its log, can be re-run with `gh run rerun <run-id>`, then `make release-watch` again; any other failure makes the release red, as below.
+2. Once it is green, open the `tn-node-deployment` pull request whose `chore` commit moves `TN_P2P_ALLOW_VERSION` in `lib/common.sh` to the tag and `TN_P2P_ALLOW_TARBALL_SHA256` to the hash on the tarball's line of the signed `SHA256SUMS`, checked as [Verify a release by hand](installing.md#verify-a-release-by-hand) shows, and link the green run in it.
 
-If `verify-release` is red, or `publish` ended with an error that sends you here because the release's assets or body changed while it was being published:
+If `verify-release` is red (`make release-watch` exits 1 and prints these steps), or `publish` ended with an error that sends you here because the release's assets or body changed while it was being published:
 
 - do not pin the release, and close any `tn-node-deployment` pull request that already pins it;
 - edit the release notes to say at the top that the release is untrusted and why (`gh release edit vX.Y.Z --notes-file <file>`), since an immutable release keeps its files;
@@ -217,7 +220,7 @@ The host may hold only letters, digits and `_.@-`, and the directory only letter
 ### Variables that travel to the server
 
 Every `RELEASE_*` and `TN_P2P_ALLOW_*` variable exported on the laptop or given on the `make` command line is set for the step on the server, except `RELEASE_REMOTE_SSH`.
-So `RELEASE_SUMS_SHA256=<hex> make release-sign-remote TAG=vX.Y.Z REMOTE=buildbox` and `make release-verify-remote TAG=vX.Y.Z REMOTE=buildbox TN_P2P_ALLOW_REBUILD=0` work as they do with the plain targets.
+So `RELEASE_SUMS_SHA256=<hex> make release-sign-remote TAG=vX.Y.Z REMOTE=buildbox`, `make release-verify-remote TAG=vX.Y.Z REMOTE=buildbox TN_P2P_ALLOW_REBUILD=0` and `make release-sign-remote TAG=vX.Y.Z REMOTE=buildbox TN_P2P_ALLOW_WAIT=0` work as they do with the plain targets.
 A value may hold only letters, digits and `_./:@%+=,-`; a variable with any other character stops the run with exit 2, and the error names it.
 For `tag` and `sign`, `RELEASE_GPG_KEY` reaches the server as the fingerprint the laptop resolved, whatever form it had on the laptop.
 `RELEASE_REMOTE_GNUPGHOME`, given on the laptop like the others, is an absolute path on the server, and its default, `$HOME/.gnupg-tn-release`, is under the server's home, not the laptop's.
@@ -270,7 +273,7 @@ A `-remote` run that succeeds ends with `==> done: release-<step> vX.Y.Z on buil
 ### The other steps
 
 `prep`, `build`, `verify` and `publish` forward no agent, and after the same first line they print two stages: `==> 1/2 buildbox: connecting` on the laptop, then the server's `==> 2/2 <hostname>: make release-<step> TAG=vX.Y.Z`, the Makefile's line for the step and the step's own output.
-`build` takes several minutes and ends with the `SHA256SUMS sha256:` line to keep for `sign`, and `publish`, which belongs on the laptop, asks `Publish vX.Y.Z? Type yes to continue:`.
+`build` takes several minutes and ends with the `SHA256SUMS sha256:` line to keep for `sign`, and `publish`, which belongs on the laptop, asks `Publish vX.Y.Z? Type yes to continue:` and then waits for the `verify-release` run as `make release-watch` does.
 `prep` leaves its changes in the server's checkout, so run the `git switch`, `git commit` and `gh pr create` commands it prints there, in an ssh session of your own; the `tag` command it names last is the plain step, which `make release-tag-remote` runs from the laptop.
 Once the release PR merges, switch that checkout back to `main` and pull it, then run `git submodule update --init -- release` as [Setup](#setup) says; until then every other step refuses that checkout.
 

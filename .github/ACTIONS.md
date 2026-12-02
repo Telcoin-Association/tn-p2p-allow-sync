@@ -292,7 +292,7 @@ The one job with a write token, `draft-release`, compiles nothing; the builds in
 
 `verify-release` repeats what `make release-publish` checked: the tag, the asset set and `SHA256SUMS`, the tarball's files, the signatures on `SHA256SUMS` against the keys at the pointer on `main`, the `--version` lines, and the rebuild.
 The release is public by the time it runs, so a failure is an alarm for a maintainer, not a gate.
-GitHub starts no workflow for an event a `GITHUB_TOKEN` caused, so after every publish check that a `verify-release` run exists for the tag, and start one with a `verify` dispatch if none does.
+GitHub starts no workflow for an event a `GITHUB_TOKEN` caused, so `make release-publish` (`etc/release-watch.sh`, also `make release-watch`) waits for a `verify-release` run after every publish and starts one with a `verify` dispatch when none appears within `TN_WAIT_GRACE` seconds; with `TN_P2P_ALLOW_WAIT=0` it leaves that check to the maintainer, by hand.
 
 ### Settings the release workflow requires
 
