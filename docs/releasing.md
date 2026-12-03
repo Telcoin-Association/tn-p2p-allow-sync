@@ -87,7 +87,7 @@ The Makefile also has `make ci`, which runs `fmt`, `clippy`, `test`, `deny` and 
 3. The tag push runs `.github/workflows/release.yaml`: `validate-tag` runs `check-tag` and `notes`, `draft-release` runs `draft`, the only job with `contents: write`, and `rebuild` builds the tag on a GitHub runner and uploads its program's sha256 as the artifact `rebuild-vX.Y.Z`.
 4. `make release-build TAG=vX.Y.Z` on the build server; note the `SHA256SUMS sha256:` line it prints last.
 5. Once `rebuild` has finished, `make release-sign TAG=vX.Y.Z` on the laptop of each signer, with that hash at the prompt or in `RELEASE_SUMS_SHA256`, one touch each; it refuses a draft whose program differs from the CI rebuild.
-6. `make release-verify TAG=vX.Y.Z` on the build server, then `make release-publish TAG=vX.Y.Z` on the laptop.
+6. `make release-publish TAG=vX.Y.Z` on the laptop; it verifies the draft once more, the signatures and the comparison with the CI rebuild included, without a rebuild ([The builds](#the-builds)), and publishes it after you type yes.
 7. The workflow's `verify-release` job runs `verify` on the published release, with `TN_P2P_ALLOW_REBUILD=1` and a read-only token, as a detective check; [After publish](#after-publish) says what to do with its result.
 
 Every step a maintainer runs can also be run from the laptop with the `-remote` targets, which run it on the build server over ssh ([Running from the laptop](#running-from-the-laptop)).
@@ -121,10 +121,25 @@ A job that failed for a transient cause, such as a download, is re-run on GitHub
 `scheduled.yaml` runs `cargo deny` and `cargo audit` on `main`'s tip every Monday as `deny-weekly` and `audit-weekly`, names that are not required checks, so their runs neither pass nor stop a release step.
 When one turns red, an advisory has been published against a dependency since the push run: a re-run of the tagged commit's `deny` or `audit` would fail as well and stop the steps that follow, and an advisory that stays needs a fix on `main` and the next patch version.
 
+### The builds
+
+The program of a release is built four times: three times before anything is signed, once after the release is public, and never between `sign` and `publish`.
+
+- `build` builds it twice on the build server and uploads the tarball only when both builds gave the same file.
+- `rebuild` builds it once on a GitHub runner, on the push of the tag, and `sign` refuses a draft whose program differs from that build ([The CI rebuild](#the-ci-rebuild)).
+- `verify-release` builds it once more on a GitHub runner after `publish` and requires the same file again ([After publish](#after-publish)).
+
+From `sign` on, the signatures over `SHA256SUMS` bind the tarball.
+`publish` fetches the draft again and checks the tag, the assets, the signatures, the `--version` lines and the CI rebuild's sha256, as `verify` does without a rebuild, and it refuses to publish a draft whose assets changed while it waited for your yes.
+A rebuild on the build server between `sign` and `publish`, which `make release-verify` runs by default, builds the commit that server already built twice, takes several minutes, and shows nothing about the server that `rebuild` did not already check from outside it.
+The one case it could add, a program that differs on a fourth build and on none of the first three, `verify-release` finds after publish.
+So the procedure above runs no `verify` between `sign` and `publish`.
+`make release-verify` stays for checking a draft or a published release by hand, with the rebuild by default, or with `TN_P2P_ALLOW_REBUILD=0` as a check of the assets, the signatures and the `--version` lines alone, in seconds.
+
 ### The CI rebuild
 
-`build`'s two builds and `verify`'s rebuild run on the build server, so without a check from elsewhere the build server alone would decide what is signed and published.
-The release workflow's `rebuild` job adds that check: on the push of the tag it builds the tagged commit on a GitHub runner with `etc/ci-rebuild.sh`, the same build `verify` runs, with the tag's `etc/Dockerfile` and `BUILD_IMAGE`.
+`build`'s two builds run on the build server, so without a check from elsewhere the build server alone would decide what is signed and published.
+The release workflow's `rebuild` job adds that check: on the push of the tag it builds the tagged commit on a GitHub runner with `etc/ci-rebuild.sh`, the same build `verify` runs with `TN_P2P_ALLOW_REBUILD=1`, with the tag's `etc/Dockerfile` and `BUILD_IMAGE`.
 It shows the program's sha256 in its step summary and uploads it as `program.sha256`, the one line `<sha256>  tn-p2p-allow-sync`, in the artifact `rebuild-vX.Y.Z`.
 While the release is a draft, `sign`, `verify` and `publish` take the newest run of `release.yaml` for the push of the tag at its commit, download that artifact and compare the draft's program with it:
 
