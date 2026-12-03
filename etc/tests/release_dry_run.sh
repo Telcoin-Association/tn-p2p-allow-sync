@@ -601,15 +601,15 @@ tar -xzf "$rd/$tarball" -C "$gate_rel/x"
 sourced tn_check_static "$gate_rel/x/$d/tn-p2p-allow-sync"
 expect_rc 0 "the release's program has no PT_INTERP program header"
 "$FX/mkelf" -i /lib/ld-musl-x86_64.so.1 "$FX/dynamic" "$v1" "$c1" "$t1" "snapshot-versions 1" "config-version 1"
-sourced tn_check_version "$FX/dynamic"
-expect_rc 1 "a program with a PT_INTERP program header fails the --version check"
+sourced tn_check_static "$FX/dynamic"
+expect_rc 1 "a program with a PT_INTERP program header fails the static check"
 expect_err "tn-p2p-allow-sync in $tarball has a PT_INTERP program header" "it says the program is linked dynamically"
-sourced tn_check_version /bin/true
+sourced tn_check_static /bin/true
 expect_rc 1 "the host's dynamically linked /bin/true fails it too"
 expect_err "has a PT_INTERP program header" "it finds the PT_INTERP header of /bin/true"
 printf '#!/bin/sh\necho %s\n' "$v1" >"$FX/script"
 chmod 0755 "$FX/script"
-sourced tn_check_version "$FX/script"
+sourced tn_check_static "$FX/script"
 expect_rc 1 "a script fails it"
 expect_err "tn-p2p-allow-sync in $tarball is not an x86-64 ELF64 program" "it says the script is no ELF program"
 
@@ -858,6 +858,8 @@ gated true hook_check_release_files "$gate_rel"
 expect_rc 0 "sign accepts a draft whose program the CI rebuild of $tag also gave"
 expect_err "the CI rebuild of $tag from $r1 (run 302 of release.yaml) gave the same tn-p2p-allow-sync, sha256 $packed" \
     "it names the run and the sha256"
+expect_err "the CI rebuild comparison stands in for tn-p2p-allow-sync --version here" \
+    "it skips the --version run in the build image, so sign and publish need no docker"
 check "it looks for the release workflow's run on the push of $tag at the release commit" \
     grep -q -F -e "run list --repo Telcoin-Association/tn-p2p-allow-sync --workflow release.yaml --commit $r1 --event push " "$GHFX/gh.log"
 check "it looks up that run's artifacts before the download" \
@@ -896,6 +898,7 @@ gated false hook_check_release_files "$gate_rel"
 expect_rc 0 "verify of a published release does not look for the CI rebuild"
 expect_err "release $tag is published: not comparing tn-p2p-allow-sync with the CI rebuild of $tag again" \
     "it says the release is published"
+expect_err "$tarball: $v1, commit $r1, $t1" "with no comparison it runs --version in the build image"
 
 # etc/ci-rebuild.sh as the rebuild job runs it: in a checkout of main whose origin has the
 # tag. The build stub stands in for docker in both modes; verify above rebuilt the tag with

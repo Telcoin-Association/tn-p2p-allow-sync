@@ -15,7 +15,9 @@ Every machine that runs a step needs the submodule at the commit `main` records,
 git submodule update --init -- release
 ```
 
-The build server needs Docker with buildx; the laptop that signs needs the maintainer's YubiKey, set up as `release/docs/yubikey-setup.md` describes, and, because it runs `sign` and `publish` itself ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)), Docker and a `gh` login with write access to the repository.
+The build server needs Docker with buildx.
+The laptop that signs needs the maintainer's YubiKey, set up as `release/docs/yubikey-setup.md` describes, and, because it runs `sign` and `publish` itself ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)), a `gh` login with write access to the repository.
+The laptop needs Docker only with `TN_P2P_ALLOW_REBUILD=1`, which rebuilds the program, or for `make nft-real-docker`.
 
 ## release.conf
 
@@ -40,8 +42,11 @@ Its hooks:
 - `hook_build` runs two `--no-cache` builds of `etc/Dockerfile` in `BUILD_IMAGE` with `RUSTUP_TOOLCHAIN=1.94.1`, a fixed `WORKDIR` and the tag's commit passed as `TN_P2P_ALLOW_GIT_SHA`, exports the binary from a `FROM scratch` stage with `buildx --output type=local`, requires the two binaries to have the same sha256, and packs the tarball with the shared deterministic `pack_tarball`.
 - `hook_check_release_files` first reads the released binary's ELF headers and refuses it unless it is an x86-64 program with no `PT_INTERP` program header, that is, linked statically and asking for no loader.
   The `--version` check alone would not notice a dynamic build, because `BUILD_IMAGE` has musl's loader and a validator's host may not.
-  It then runs the binary's `--version` in `BUILD_IMAGE`, with no network and as an unprivileged user, and requires exactly five lines: `tn-p2p-allow-sync` and the version, `commit` and the tag's commit, `target x86_64-unknown-linux-musl`, a `snapshot-versions` line that lists 1, and `config-version 1`.
-  While the release is a draft it also requires the binary to have the sha256 that the release workflow's `rebuild` job recorded for the tag ([The CI rebuild](#the-ci-rebuild)); a dry run, `build`'s own check and a published release skip that comparison.
+  While the release is a draft it then requires the binary to have the sha256 that the release workflow's `rebuild` job recorded for the tag ([The CI rebuild](#the-ci-rebuild)); a dry run, `build`'s own check and a published release skip that comparison.
+  Where that comparison did not happen, or with `TN_P2P_ALLOW_REBUILD=1`, it runs the binary's `--version` in `BUILD_IMAGE`, with no network and as an unprivileged user, and requires exactly five lines: `tn-p2p-allow-sync` and the version, `commit` and the tag's commit, `target x86_64-unknown-linux-musl`, a `snapshot-versions` line that lists 1, and `config-version 1`.
+  Once the comparison has passed, the binary is the one the tag builds, and so are its `--version` lines.
+  Then, without `TN_P2P_ALLOW_REBUILD=1`, the hook skips the `--version` run and prints that the comparison stands in for it.
+  `build`'s own check on the build server and the release workflow's `verify-release` job run `--version` on the same binary, natively.
   With `TN_P2P_ALLOW_REBUILD=1` it also rebuilds the binary from the tag's commit, with that commit's `etc/Dockerfile` and `BUILD_IMAGE`, and requires the same file; `build`'s own check skips the rebuild, because `hook_build` has just built twice.
 - `hook_check_tag_extra` runs inside `check-tag`, and so in `tag` before it creates the tag and in `build`, `sign`, `verify` and `publish`, on the tag's commit.
   It refuses a commit whose `Cargo.toml`, `.cargo/config.toml`, `.cargo/config` or `etc/Dockerfile` has a line, outside a `#` comment, that names both `panic` and `abort` in any case: the release build keeps `panic = "unwind"`, so that a panic exits 101 and the deployment scripts read it as a bug.
@@ -68,7 +73,7 @@ A `-remote` target, run on the laptop, runs the same step on the build server ov
 | `make release-draft TAG=vX.Y.Z` | `draft` | CI only | creates the draft release |
 | `make release-build TAG=vX.Y.Z` | `build` | build server, Linux x86_64 | builds the tarball, writes `SHA256SUMS`, uploads both to the draft and prints `SHA256SUMS sha256: <hex>` |
 | `make release-sign TAG=vX.Y.Z` | `sign` | laptop | re-checks the draft's files, compares its program with the CI rebuild of the tag and the `SHA256SUMS` hash with the one `build` printed, and appends your signature to `SHA256SUMS.asc`; it rebuilds the binary only with `TN_P2P_ALLOW_REBUILD=1`, since an amd64 build under emulation on a Mac is slow |
-| `make release-verify TAG=vX.Y.Z` | `verify` | build server, CI, operators | re-checks the tag, the assets, the signatures and the `--version` lines, on a draft the CI rebuild's sha256 too, and rebuilds the binary from the tag, since the target sets `TN_P2P_ALLOW_REBUILD=1` unless you pass `TN_P2P_ALLOW_REBUILD=0` |
+| `make release-verify TAG=vX.Y.Z` | `verify` | build server, CI, operators | re-checks the tag, the assets, the signatures and the `--version` lines, on a draft the CI rebuild's sha256 too, and rebuilds the binary from the tag, since the target sets `TN_P2P_ALLOW_REBUILD=1` unless you pass `TN_P2P_ALLOW_REBUILD=0`; with `TN_P2P_ALLOW_REBUILD=0`, a draft that matches the CI rebuild skips the `--version` run |
 | `make release-publish TAG=vX.Y.Z` | `publish` | laptop | verifies, then publishes the draft after you confirm |
 | `make release-<step>-remote TAG=vX.Y.Z REMOTE=host[:dir]` | `prep`, `tag`, `build`, `sign`, `verify` or `publish` | laptop | runs `make release-<step>` over ssh in the build server's checkout, which must be clean and at `origin/main`'s tip; for `tag` and `sign` it forwards the laptop's gpg-agent, so gpg on the server signs through it while the YubiKey stays in the laptop; run `sign` and `publish` with the plain targets instead ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)) |
 | `make release-setup-remote REMOTE=host[:dir]` | | laptop | creates the build server's GnuPG home for the forwarded agent, imports the keys of `release/keys` into it and shows it; `release-tag-remote` and `release-sign-remote` do this first, so run it alone to check a server |
@@ -176,7 +181,9 @@ make release-publish TAG=vX.Y.Z
 ```
 
 They fetch the draft and the `rebuild` artifact with the laptop's own `gh` login, from GitHub, not through the server.
-Neither builds anything unless `TN_P2P_ALLOW_REBUILD=1` is set, but both run the program's `--version` in `BUILD_IMAGE`, so the laptop needs Docker as well as `gh`.
+Once the comparison with the CI rebuild has passed, both skip the program's `--version` run and print that the comparison stands in for it, so the laptop needs `gh` and no Docker.
+Neither builds anything unless `TN_P2P_ALLOW_REBUILD=1` is set.
+With `TN_P2P_ALLOW_REBUILD=1`, `sign` rebuilds the program and runs its `--version` in `BUILD_IMAGE`; that needs Docker, and on a Mac it runs under emulation, so it is slow.
 `publish` also refuses a `release.sh` or `release.conf` that differs from `main`'s, so pull `main` on the laptop and update the submodule first ([Setup](#setup)).
 With `make release-sign-remote` or `make release-publish-remote` the server itself answers whether its program matches the CI rebuild, and for `sign` the forwarded agent signs whatever the server sends it: the touch confirms that a signature happens, not what it covers.
 Keep the `-remote` targets for `prep`, `tag`, `build` and `verify`.
@@ -202,7 +209,8 @@ The server does not need to know the signing key: the laptop resolves it and pas
 - gpg-agent with its extra socket, which GnuPG 2.1.13 and later create; `gpgconf --list-dirs agent-extra-socket` prints its path.
 - A graphical pinentry such as pinentry-mac, which the YubiKey setup installs, because a curses pinentry cannot open the server's terminal.
 - ssh access to the server, and a checkout of this repository on a `main` that has the `-remote` targets, to run `make` from.
-- For `sign` and `publish`, Docker and a `gh` login with write access to the repository ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)).
+- For `sign` and `publish`, a `gh` login with write access to the repository ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)).
+- Docker is optional: `sign` and `publish` need it only with `TN_P2P_ALLOW_REBUILD=1`, and `make nft-real-docker` needs it to run the real-kernel test in a container.
 - The signing key in `RELEASE_GPG_KEY`, or in `git config user.signingkey` of that checkout.
 
 ### REMOTE
