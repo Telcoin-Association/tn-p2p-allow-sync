@@ -377,13 +377,57 @@ check "the tarball holds $d/ with the program and the three license files" test 
 packed=$(tar -xzOf "$rd/$tarball" "$d/tn-p2p-allow-sync" | sha256sum | awk '{ print $1 }') || packed=
 check "the tarball's program is the one both builds gave" test "$packed" = "$b1"
 
+# the file make release-build keeps for make release-sign (etc/release-sums.sh): keep mirrors
+# a command's output, passes its exit code on and writes the hex of the last SHA256SUMS
+# sha256: line, less a pty's CR, to ARTIFACT_ROOT/<TAG>.sums-sha256; with runs a command with
+# RELEASE_SUMS_SHA256 set from that file, unless the variable is set already
+sumsf=$clone/target/release-artifacts/$tag.sums-sha256
+step "$clone" ./etc/release-sums.sh path "$tag"
+expect_rc 0 "release-sums path names the file"
+expect_out "$sumsf" "beside the artifact directory, under ARTIFACT_ROOT"
+step "$clone" ./etc/release-sums.sh keep "$tag" sh -c 'printf "SHA256SUMS sha256: %s\r\n" "$1"; exit 3' sh "$sums"
+expect_rc 3 "release-sums keep passes a failing command's exit code on"
+expect_out "SHA256SUMS sha256: $sums" "and mirrors its output"
+check "a failed command leaves no file" test ! -e "$sumsf"
+step "$clone" ./etc/release-sums.sh with "$tag" sh -c 'printf "%s\n" "${RELEASE_SUMS_SHA256:-unset}"'
+expect_rc 0 "release-sums with runs its command without the file"
+expect_out unset "leaving RELEASE_SUMS_SHA256 unset"
+expect_err "no target/release-artifacts/$tag.sums-sha256 here" "and says there is no file"
+step "$clone" ./etc/release-sums.sh keep "$tag" sh -c 'echo built'
+expect_rc 0 "release-sums keep accepts a command that prints no such line"
+expect_err "warning: the build printed no SHA256SUMS sha256: line" "with a warning"
+check "and leaves no file" test ! -e "$sumsf"
+step "$clone" ./etc/release-sums.sh keep "$tag" \
+    sh -c 'printf "SHA256SUMS sha256: %s\r\nSHA256SUMS sha256: %s\r\n" "$1" "$2"' sh "$(printf '%064d' 0)" "$sums"
+expect_rc 0 "release-sums keep runs a command that prints the line"
+expect_err "SHA256SUMS sha256 kept in target/release-artifacts/$tag.sums-sha256 for release-sign" "and says where it kept the hex"
+check "the file holds the hex of the last line, without the CR" test "$(cat "$sumsf")" = "$sums"
+step "$clone" env RELEASE_SUMS_SHA256=set-already ./etc/release-sums.sh with "$tag" sh -c 'printf "%s\n" "$RELEASE_SUMS_SHA256"'
+expect_rc 0 "release-sums with runs its command when RELEASE_SUMS_SHA256 is set"
+expect_out set-already "and leaves the variable as it is"
+cp "$sumsf" "$FX/sums.kept"
+printf 'not a hash\n' >"$sumsf"
+step "$clone" ./etc/release-sums.sh with "$tag" sh -c 'echo ran'
+expect_rc 2 "release-sums with refuses a file that holds no sha256"
+expect_err "holds no SHA256SUMS sha256" "and says so"
+cp "$FX/sums.kept" "$sumsf"
+step "$clone" make -n release-build "TAG=$tag"
+expect_rc 0 "make -n release-build prints its recipe"
+expect_out "./etc/release-sums.sh keep \"$tag\" ./release/release.sh build \"$tag\"" "the build runs through release-sums keep"
+step "$clone" make -n release-sign "TAG=$tag"
+expect_rc 0 "make -n release-sign prints its recipe"
+expect_out "./etc/release-sums.sh with \"$tag\" ./release/release.sh sign \"$tag\"" "the sign runs through release-sums with"
+
 # an unsigned copy of the release for the signature over ssh below
 rd2=$FX/release-dir-remote
 cp -a "$rd" "$rd2"
 
-step "$clone" rel RELEASE_DIR="$rd" RELEASE_YES=1 RELEASE_SUMS_SHA256="$sums" RELEASE_GPG_KEY="$fpr" \
-    ./release/release.sh sign "$tag"
-expect_rc 0 "sign adds alice's signature over SHA256SUMS"
+# the sign as make release-sign runs it: with reads the hex keep wrote above
+step "$clone" rel RELEASE_DIR="$rd" RELEASE_YES=1 RELEASE_GPG_KEY="$fpr" \
+    ./etc/release-sums.sh with "$tag" ./release/release.sh sign "$tag"
+expect_rc 0 "sign adds alice's signature over SHA256SUMS, with the sha256 that build kept"
+expect_err "SHA256SUMS sha256 from target/release-artifacts/$tag.sums-sha256: $sums" "with says which file it read"
+expect_err "SHA256SUMS sha256 matches the value from the build step" "and release.sh accepts the value"
 expect_out "signed $tag as @alice: 1/1 signatures" "sign counts one of one required signature"
 expect_err "dry run: not comparing tn-p2p-allow-sync with the CI rebuild of $tag" "a dry run signs without the CI rebuild"
 

@@ -71,8 +71,8 @@ A `-remote` target, run on the laptop, runs the same step on the build server ov
 | `make release-check-tag TAG=vX.Y.Z` | `check-tag` | CI, build server, laptop | validates the pushed tag: signed, annotated, by an allowlisted key, on `main`, with the version and changelog rules |
 | `make release-notes TAG=vX.Y.Z` | `notes` | CI, build server | renders the release body |
 | `make release-draft TAG=vX.Y.Z` | `draft` | CI only | creates the draft release |
-| `make release-build TAG=vX.Y.Z` | `build` | build server, Linux x86_64 | builds the tarball, writes `SHA256SUMS`, uploads both to the draft and prints `SHA256SUMS sha256: <hex>` |
-| `make release-sign TAG=vX.Y.Z` | `sign` | laptop | re-checks the draft's files, compares its program with the CI rebuild of the tag and the `SHA256SUMS` hash with the one `build` printed, and appends your signature to `SHA256SUMS.asc`; it rebuilds the binary only with `TN_P2P_ALLOW_REBUILD=1`, since an amd64 build under emulation on a Mac is slow |
+| `make release-build TAG=vX.Y.Z` | `build` | build server, Linux x86_64 | builds the tarball, writes `SHA256SUMS`, uploads both to the draft, prints `SHA256SUMS sha256: <hex>` and keeps the hex in `target/release-artifacts/vX.Y.Z.sums-sha256` for `sign`; the `-remote` target keeps it on the laptop |
+| `make release-sign TAG=vX.Y.Z` | `sign` | laptop | re-checks the draft's files, compares its program with the CI rebuild of the tag and the `SHA256SUMS` hash with the one `build` printed, read from `target/release-artifacts/vX.Y.Z.sums-sha256` unless `RELEASE_SUMS_SHA256` is set and asked for when neither is there, and appends your signature to `SHA256SUMS.asc`; it rebuilds the binary only with `TN_P2P_ALLOW_REBUILD=1`, since an amd64 build under emulation on a Mac is slow |
 | `make release-verify TAG=vX.Y.Z` | `verify` | build server, CI, operators | re-checks the tag, the assets, the signatures and the `--version` lines, on a draft the CI rebuild's sha256 too, and rebuilds the binary from the tag, since the target sets `TN_P2P_ALLOW_REBUILD=1` unless you pass `TN_P2P_ALLOW_REBUILD=0`; with `TN_P2P_ALLOW_REBUILD=0`, a draft that matches the CI rebuild skips the `--version` run |
 | `make release-publish TAG=vX.Y.Z` | `publish` | laptop | verifies, then publishes the draft after you confirm |
 | `make release-<step>-remote TAG=vX.Y.Z REMOTE=host[:dir]` | `prep`, `tag`, `build`, `sign`, `verify` or `publish` | laptop | runs `make release-<step>` over ssh in the build server's checkout, which must be clean and at `origin/main`'s tip; for `tag` and `sign` it forwards the laptop's gpg-agent, so gpg on the server signs through it while the YubiKey stays in the laptop; run `sign` and `publish` with the plain targets instead ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)) |
@@ -85,8 +85,8 @@ The Makefile also has `make ci`, which runs `fmt`, `clippy`, `test`, `deny` and 
 1. `make release-prep TAG=vX.Y.Z` on the build server, then open the PR `release: vX.Y.Z` it prints and merge it alone.
 2. Once the push of that merge to `main` has finished its required checks, all green ([The required checks](#the-required-checks)), `make release-tag TAG=vX.Y.Z` on the laptop, or with the `-remote` target, one touch of the YubiKey.
 3. The tag push runs `.github/workflows/release.yaml`: `validate-tag` runs `check-tag` and `notes`, `draft-release` runs `draft`, the only job with `contents: write`, and `rebuild` builds the tag on a GitHub runner and uploads its program's sha256 as the artifact `rebuild-vX.Y.Z`.
-4. `make release-build TAG=vX.Y.Z` on the build server; note the `SHA256SUMS sha256:` line it prints last.
-5. Once `rebuild` has finished, `make release-sign TAG=vX.Y.Z` on the laptop of each signer, with that hash at the prompt or in `RELEASE_SUMS_SHA256`, one touch each; it refuses a draft whose program differs from the CI rebuild.
+4. `make release-build-remote TAG=vX.Y.Z REMOTE=buildbox` from the laptop, which keeps the hex of the `SHA256SUMS sha256:` line the build prints last in `target/release-artifacts/vX.Y.Z.sums-sha256` here, for `sign`; `make release-build TAG=vX.Y.Z` by hand on the build server keeps that file there instead, so note the line.
+5. Once `rebuild` has finished, `make release-sign TAG=vX.Y.Z` on the laptop of each signer, one touch each; it reads the hash from that file when the build ran from this laptop, else takes it from `RELEASE_SUMS_SHA256` or asks for it at a prompt, and it refuses a draft whose program differs from the CI rebuild.
 6. `make release-publish TAG=vX.Y.Z` on the laptop; it verifies the draft once more, the signatures and the comparison with the CI rebuild included, without a rebuild ([The builds](#the-builds)), and publishes it after you type yes.
 7. The workflow's `verify-release` job runs `verify` on the published release, with `TN_P2P_ALLOW_REBUILD=1` and a read-only token, as a detective check; [After publish](#after-publish) says what to do with its result.
 
@@ -261,7 +261,7 @@ make release-tag-remote TAG=vX.Y.Z REMOTE=buildbox
 make release-sign TAG=vX.Y.Z
 ```
 
-Between them, the tag push starts the workflow that drafts and rebuilds the release, and `make release-build-remote TAG=vX.Y.Z REMOTE=buildbox` builds it; keep the `SHA256SUMS sha256:` line it prints last, because `sign` asks for it.
+Between them, the tag push starts the workflow that drafts and rebuilds the release, and `make release-build-remote TAG=vX.Y.Z REMOTE=buildbox` builds it and keeps the hex of the `SHA256SUMS sha256:` line it prints last in `target/release-artifacts/vX.Y.Z.sums-sha256` on the laptop, which `sign` reads; its `==> done` line names the file.
 The second command is the plain `sign`, on the laptop ([Sign and publish on the laptop](#sign-and-publish-on-the-laptop)): it prints the Makefile's line for the step and goes straight to the `sign` prompts below.
 `make release-sign-remote TAG=vX.Y.Z REMOTE=buildbox` would run the same step on the server through the forwarded agent, in the four stages below, as `tag` does.
 Plug the YubiKey in before each command and leave it in until the command ends.
@@ -283,7 +283,8 @@ On the laptop, pinentry asks for the PIN if this is the first signature since th
 `release.sh` then prints the tag, the commit and the signer and asks `Push vX.Y.Z to origin? Type yes to continue:`; type `yes`, and the server pushes the tag, which starts the workflow that drafts and rebuilds the release.
 
 For `sign`, `release.sh` fetches the draft's files and re-checks them, the comparison with the CI rebuild included, then prints the tag, the commit, the signer, the signatures so far and the sha256 of the draft's `SHA256SUMS`.
-Unless `RELEASE_SUMS_SHA256` is set, it asks `Paste the SHA256SUMS sha256 from the last line of the build step:`; paste the line `build` printed last, or its hex alone, and a value that does not match stops the step before anything is signed.
+Unless `RELEASE_SUMS_SHA256` is set, the target reads the hash from `target/release-artifacts/vX.Y.Z.sums-sha256`, which the build step kept on the machine it ran from (`make release-build-remote` keeps it on the laptop), and prints `SHA256SUMS sha256 from target/release-artifacts/vX.Y.Z.sums-sha256: <hex>`; without that file it asks `Paste the SHA256SUMS sha256 from the last line of the build step:`, and you paste the line `build` printed last, or its hex alone.
+A value that does not match stops the step before anything is signed.
 It then asks `Sign SHA256SUMS for vX.Y.Z? Type yes to continue:`, and after `yes` the PIN and the touch follow as for `tag`.
 `release.sh` uploads the new `SHA256SUMS.asc` to the draft and prints `signed vX.Y.Z as @<handle>: <n>/<required> signatures`.
 A line `gpg: problem with fast path key listing: Forbidden - ignored` from the server, in a `-remote` run, is gpg noting that the restricted socket refuses a key listing; it is harmless.
@@ -293,7 +294,7 @@ A `-remote` run that succeeds ends with `==> done: release-<step> vX.Y.Z on buil
 ### The other steps
 
 `prep`, `build`, `verify` and `publish` forward no agent, and after the same first line they print two stages: `==> 1/2 buildbox: connecting` on the laptop, then the server's `==> 2/2 <hostname>: make release-<step> TAG=vX.Y.Z`, the Makefile's line for the step and the step's own output.
-`build` takes several minutes and ends with the `SHA256SUMS sha256:` line to keep for `sign`, and `publish`, which belongs on the laptop, asks `Publish vX.Y.Z? Type yes to continue:`.
+`build` takes several minutes and ends with the `SHA256SUMS sha256:` line, whose hex the laptop keeps in `target/release-artifacts/vX.Y.Z.sums-sha256` for `sign` (the `==> done` line names the file), and `publish`, which belongs on the laptop, asks `Publish vX.Y.Z? Type yes to continue:`.
 `prep` leaves its changes in the server's checkout, so run the `git switch`, `git commit` and `gh pr create` commands it prints there, in an ssh session of your own; the `tag` command it names last is the plain step, which `make release-tag-remote` runs from the laptop.
 Once the release PR merges, switch that checkout back to `main` and pull it, then run `git submodule update --init -- release` as [Setup](#setup) says; until then every other step refuses that checkout.
 
