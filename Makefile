@@ -104,19 +104,25 @@ release-verify: export TN_P2P_ALLOW_REBUILD ?= 1
 release-prep: what = sets the version and the changelog for $(TAG) on this checkout of main, then prints the commands that open the release PR
 release-tag: what = signs $(TAG) on main's tip with your key and pushes it: enter the PIN and touch the YubiKey when pinentry asks, then type yes to push
 release-check-tag release-notes release-draft: what = a CI step, run by hand only to rehearse
-release-build: what = builds $(TAG) twice in docker (several minutes) and uploads the tarball and SHA256SUMS to the draft: keep the SHA256SUMS sha256 line it prints last for the sign step
-release-sign: what = fetches the draft's files, asks for the SHA256SUMS sha256 the build step printed and for a yes, then signs: enter the PIN and touch the YubiKey when pinentry asks
+release-build: what = builds $(TAG) twice in docker (several minutes), uploads the tarball and SHA256SUMS to the draft and keeps the SHA256SUMS sha256 it prints last in target/release-artifacts/$(TAG).sums-sha256 for the sign step
+release-sign: what = fetches the draft's files, takes the SHA256SUMS sha256 from RELEASE_SUMS_SHA256, else from target/release-artifacts/$(TAG).sums-sha256 where the build step kept it, else asks for it, then asks for a yes and signs: enter the PIN and touch the YubiKey when pinentry asks
 release-verify: what = re-checks the tag, the assets, the signatures and the --version lines, and rebuilds the program from the tag unless TN_P2P_ALLOW_REBUILD=0
 release-publish: what = verifies the draft, then publishes it after you type yes, then waits for its verify-release run
 release-watch: what = waits for the verify-release run of the published release, dispatching verify when none appears
 
 # release pipeline: every step runs the release script of the signing submodule, which
-# parses and checks TAG
+# parses and checks TAG. build runs through etc/release-sums.sh, which keeps the hex of the
+# SHA256SUMS sha256 line the step prints last in target/release-artifacts/$(TAG).sums-sha256,
+# and sign too, which sets RELEASE_SUMS_SHA256 from that file unless the variable is set, so
+# nobody carries the value from one command to the next by hand
+run = ./release/release.sh $(patsubst release-%,%,$@) "$(TAG)"
+release-build: run = ./etc/release-sums.sh keep "$(TAG)" ./release/release.sh build "$(TAG)"
+release-sign: run = ./etc/release-sums.sh with "$(TAG)" ./release/release.sh sign "$(TAG)"
 release-prep release-tag release-check-tag release-notes release-draft release-build release-sign release-verify:
 	@test -n "$(TAG)" || { echo "usage: make $@ TAG=vX.Y.Z[-rcN]"; exit 2; }
 	@test -f release/release.sh || { echo "release/ is not checked out: run git submodule update --init -- release"; exit 2; }
 	@printf '==> %s %s: %s\n' '$@' '$(TAG)' "$(what)" >&2
-	./release/release.sh $(patsubst release-%,%,$@) "$(TAG)"
+	$(run)
 
 # publish, then release-watch: etc/release-watch.sh waits for the verify-release run of the
 # published release, dispatches verify when a publish made with a token started none, and
@@ -139,7 +145,8 @@ release-watch:
 # server, and for tag and sign forwards this machine's restricted gpg-agent socket into a GnuPG
 # home of its own there, so the key never leaves the laptop (docs/releasing.md, "Running from
 # the laptop"); the script passes every RELEASE_* and TN_P2P_ALLOW_* variable on, among them
-# RELEASE_REMOTE_GNUPGHOME, a path on the server
+# RELEASE_REMOTE_GNUPGHOME, a path on the server; build keeps the hex of the SHA256SUMS sha256
+# line in target/release-artifacts/$(TAG).sums-sha256 here, where release-sign reads it
 release-prep-remote release-tag-remote release-build-remote release-sign-remote release-verify-remote release-publish-remote:
 	@test -n "$(TAG)" || { echo "usage: make $@ TAG=vX.Y.Z[-rcN] REMOTE=host[:dir]"; exit 2; }
 	@test -n "$(REMOTE)" || { echo "usage: make $@ TAG=vX.Y.Z[-rcN] REMOTE=host[:dir]"; exit 2; }

@@ -278,7 +278,8 @@ The job definitions are the exception: GitHub reads `release.yaml` from the tagg
 No attestation stands behind a release here, unlike telcoin-network: the full suite, the real-kernel job included, is a required pull request check, and the program is reproducible.
 `make release-build` builds the program twice from a pristine worktree of the tag, with `etc/Dockerfile` in `BUILD_IMAGE`, `--pull` and `--no-cache`, and uploads nothing unless both builds are the same file.
 `make release-verify` (where `TN_P2P_ALLOW_REBUILD` defaults to 1) and `verify-release` rebuild it from the tagged commit and require the same file again; `make release-sign` rebuilds only with `TN_P2P_ALLOW_REBUILD=1`, since an amd64 build under emulation on a Mac is slow.
-The builds before publish run on the build server (`build`'s two and `verify`'s rebuild) and in the CI `rebuild` job, the one the server does not control: on the push of the tag, before anything is signed, a GitHub runner builds the tagged commit the same way with `etc/ci-rebuild.sh`.
+The builds before publish are `build`'s two on the build server and the CI `rebuild` job's, the one the server does not control: on the push of the tag, before anything is signed, a GitHub runner builds the tagged commit the same way with `etc/ci-rebuild.sh`.
+No step between `sign` and `publish` builds the program again ([`docs/releasing.md`](../docs/releasing.md#the-builds)).
 It writes `program.sha256`, one line `<sha256>  tn-p2p-allow-sync`, to the step summary and uploads it as the artifact `rebuild-<tag>` (for v0.1.1, `rebuild-v0.1.1`).
 Only the push of the tag runs `rebuild`, never a dispatch or a published release, so the run that holds `rebuild-<tag>` is the `push` run of that tag (`gh run list --workflow release.yaml --event push`, then `gh run download <run-id> -n rebuild-<tag>`).
 While the release is a draft, `sign`, `verify` and `publish` each compare the draft's program with that sha256 and stop on a difference; `build`'s own check and a published release skip the comparison ([`docs/releasing.md`](../docs/releasing.md#the-ci-rebuild)).
@@ -290,7 +291,7 @@ The one job with a write token, `draft-release`, compiles nothing; the builds in
 
 ### The post-publish check is detective only
 
-`verify-release` repeats what `make release-publish` checked: the tag, the asset set and `SHA256SUMS`, the tarball's files, the signatures on `SHA256SUMS` against the keys at the pointer on `main`, the `--version` lines, and the rebuild.
+`verify-release` repeats what `make release-publish` checked, the tag, the asset set and `SHA256SUMS`, the tarball's files, the signatures on `SHA256SUMS` against the keys at the pointer on `main` and the `--version` lines, and adds the rebuild from the tag, the first build since the `rebuild` job on the push of the tag.
 The release is public by the time it runs, so a failure is an alarm for a maintainer, not a gate.
 GitHub starts no workflow for an event a `GITHUB_TOKEN` caused, so `make release-publish` (`etc/release-watch.sh`, also `make release-watch`) waits for a `verify-release` run after every publish and starts one with a `verify` dispatch when none appears within `TN_WAIT_GRACE` seconds; with `TN_P2P_ALLOW_WAIT=0` it leaves that check to the maintainer, by hand.
 
