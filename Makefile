@@ -2,7 +2,7 @@
 # Every target runs the command CI or the release procedure runs, so a local pass means a CI
 # pass (.github/ACTIONS.md) and a release step behaves the same from make or by hand.
 
-.PHONY: help ci fuzz mutants nft-real nft-real-docker release-prep release-tag release-check-tag release-notes release-draft release-build release-sign release-verify release-publish release-setup-remote release-prep-remote release-tag-remote release-build-remote release-sign-remote release-verify-remote release-publish-remote
+.PHONY: help ci fuzz mutants nft-real nft-real-docker release-prep release-tag release-check-tag release-notes release-draft release-build release-sign release-verify release-publish release-watch release-setup-remote release-prep-remote release-tag-remote release-build-remote release-sign-remote release-verify-remote release-publish-remote
 
 .DEFAULT_GOAL := help
 
@@ -22,6 +22,9 @@ help:
 	@echo "make release-<step> TAG=vX.Y.Z[-rcN]"
 	@echo "                               one step of release/release.sh: prep, tag, check-tag, notes,"
 	@echo "                               draft, build, sign, verify or publish (release/docs/signing.md)"
+	@echo "make release-watch TAG=vX.Y.Z[-rcN]"
+	@echo "                               waits for the verify-release run of TAG, dispatching verify when"
+	@echo "                               none appears; release-publish runs it after publish"
 	@echo "make release-<step>-remote TAG=vX.Y.Z[-rcN] REMOTE=host[:dir]"
 	@echo "                               the same step, run over ssh on the build server at host, in the"
 	@echo "                               checkout dir there (default: one named like this directory under"
@@ -104,7 +107,8 @@ release-check-tag release-notes release-draft: what = a CI step, run by hand onl
 release-build: what = builds $(TAG) twice in docker (several minutes), uploads the tarball and SHA256SUMS to the draft and keeps the SHA256SUMS sha256 it prints last in target/release-artifacts/$(TAG).sums-sha256 for the sign step
 release-sign: what = fetches the draft's files, takes the SHA256SUMS sha256 from RELEASE_SUMS_SHA256, else from target/release-artifacts/$(TAG).sums-sha256 where the build step kept it, else asks for it, then asks for a yes and signs: enter the PIN and touch the YubiKey when pinentry asks
 release-verify: what = re-checks the tag, the assets, the signatures and the --version lines, and rebuilds the program from the tag unless TN_P2P_ALLOW_REBUILD=0
-release-publish: what = verifies the draft, then publishes it after you type yes
+release-publish: what = verifies the draft, then publishes it after you type yes, then waits for its verify-release run
+release-watch: what = waits for the verify-release run of the published release, dispatching verify when none appears
 
 # release pipeline: every step runs the release script of the signing submodule, which
 # parses and checks TAG. build runs through etc/release-sums.sh, which keeps the hex of the
@@ -114,11 +118,27 @@ release-publish: what = verifies the draft, then publishes it after you type yes
 run = ./release/release.sh $(patsubst release-%,%,$@) "$(TAG)"
 release-build: run = ./etc/release-sums.sh keep "$(TAG)" ./release/release.sh build "$(TAG)"
 release-sign: run = ./etc/release-sums.sh with "$(TAG)" ./release/release.sh sign "$(TAG)"
-release-prep release-tag release-check-tag release-notes release-draft release-build release-sign release-verify release-publish:
+release-prep release-tag release-check-tag release-notes release-draft release-build release-sign release-verify:
 	@test -n "$(TAG)" || { echo "usage: make $@ TAG=vX.Y.Z[-rcN]"; exit 2; }
 	@test -f release/release.sh || { echo "release/ is not checked out: run git submodule update --init -- release"; exit 2; }
 	@printf '==> %s %s: %s\n' '$@' '$(TAG)' "$(what)" >&2
 	$(run)
+
+# publish, then release-watch: etc/release-watch.sh waits for the verify-release run of the
+# published release, dispatches verify when a publish made with a token started none, and
+# ends with the run's URL and conclusion; TN_P2P_ALLOW_WAIT=0 prints the steps for doing that
+# by hand instead (docs/releasing.md, After publish)
+release-publish:
+	@test -n "$(TAG)" || { echo "usage: make $@ TAG=vX.Y.Z[-rcN]"; exit 2; }
+	@test -f release/release.sh || { echo "release/ is not checked out: run git submodule update --init -- release"; exit 2; }
+	@printf '==> %s %s: %s\n' '$@' '$(TAG)' "$(what)" >&2
+	./release/release.sh publish "$(TAG)"
+	$(MAKE) --no-print-directory release-watch TAG="$(TAG)"
+
+release-watch:
+	@test -n "$(TAG)" || { echo "usage: make $@ TAG=vX.Y.Z[-rcN]"; exit 2; }
+	@printf '==> %s %s: %s\n' '$@' '$(TAG)' "$(what)" >&2
+	bash etc/release-watch.sh "$(TAG)"
 
 # the same steps from the laptop that holds the YubiKey: etc/release-remote.sh runs the plain
 # target over ssh in the checkout at REMOTE=host[:dir], so docker, gh and git push run on the
